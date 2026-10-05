@@ -624,9 +624,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
               <span className="text-xs font-black text-indigo-700 uppercase tracking-wider">
                 + Add / Edit SDs
               </span>
-              <span className="text-[10px] text-slate-400 font-semibold">
-                for {BRANCHES[activeBranch]?.name}
-              </span>
             </button>
           )}
         </div>

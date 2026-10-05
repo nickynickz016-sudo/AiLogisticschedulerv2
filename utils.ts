@@ -53,14 +53,28 @@ export const formatJobNoForExcel = (id: string): string => {
   if (!id) return '';
   // First strip multi-day, sub-job, hash suffixes
   let clean = getCleanJobNo(id);
-  // Strip leading AE- prefix (case-insensitive, with hyphen, underscore or space)
-  clean = clean.replace(/^AE[-_ ]?/i, '');
-  // Also strip any remaining day/sub suffixes if present (e.g., -D1, -Day 2, #...)
-  clean = clean.replace(/[-_]D\d+(-\d+)?$/i, '')
-               .replace(/[-_]Day\s*\d+(-\d+)?$/i, '')
-               .replace(/#.*$/, '')
-               .trim();
-  return clean;
+  
+  // Repeatedly strip prefixes and suffixes to handle combinations like WH-AE-1234 or 1234-WH or WH1234WH
+  for (let i = 0; i < 3; i++) {
+    // Strip leading branch/warehouse/type prefixes (e.g., WH-, WAREHOUSE-, AE-, KSA-, etc.)
+    clean = clean.replace(/^(WH|WAREHOUSE|AE|DXB|AUH|DOH|RUH|JED|KSA|QATAR|QAT|QA|SA|IMP|EXP|TR|WUAE|WKSA|WQAT|JOB|ICS)[-_ :]+/i, '');
+    clean = clean.replace(/^(WH|WAREHOUSE|AE|QA|SA|KSA|QAT|IMP|EXP|JOB)(\d+)/i, '$2');
+    
+    // Strip trailing warehouse/branch/day/part suffixes (e.g., -WH, _WH, WH, -WAREHOUSE, etc.)
+    clean = clean.replace(/[-_ :]+(WH|WAREHOUSE|AE|DXB|AUH|DOH|RUH|JED|KSA|QATAR|QAT|QA|SA|IMP|EXP|TR|WUAE|WKSA|WQAT|JOB|ICS)$/i, '');
+    clean = clean.replace(/(\d+)(WH|WAREHOUSE|AE|QA|SA|KSA|QAT|IMP|EXP|JOB)$/i, '$1');
+    
+    // Strip any remaining day/sub/part suffixes if present (e.g., -D1, -Day 2, #day1, -Part 1, .1, etc.)
+    clean = clean.replace(/[-_ ]*D\d+(-\d+)?$/i, '')
+                 .replace(/[-_ ]*Day\s*\d+(-\d+)?$/i, '')
+                 .replace(/[-_ ]*Part\s*\d+$/i, '')
+                 .replace(/\s*\([Dd]ay\s*\d+\)$/i, '')
+                 .replace(/\s*\([Pp]art\s*\d+\)$/i, '')
+                 .replace(/#.*$/, '')
+                 .trim();
+  }
+
+  return clean.trim() || id.trim();
 };
 
 export const getJobDayNumber = (id: string): number => {

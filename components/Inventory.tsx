@@ -1,8 +1,8 @@
 
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, Edit2, Save, X, Plus, Package, AlertTriangle, Loader2, Database, FileInput, ClipboardList, ChevronRight, Calculator, Truck, User, MapPin, RefreshCw, Trash2, Printer, ChevronDown, FileText, FileDown, Calendar, Info, CheckCircle2, BarChart2 } from 'lucide-react';
+import { Search, Edit2, Save, X, Plus, Package, AlertTriangle, Loader2, Database, FileInput, ClipboardList, ChevronRight, Calculator, Truck, User, MapPin, RefreshCw, Trash2, Printer, ChevronDown, FileText, FileDown, Calendar, Info, CheckCircle2, BarChart2, RotateCcw, FileSpreadsheet, History } from 'lucide-react';
 import { supabase, fetchAllJobsFromDb } from '../supabaseClient';
-import { InventoryItem, Job, JobCostSheet, CostSheetItem, UserProfile, InventoryConsumption, InventoryPriceHistory, BranchCode, BRANCHES, getBranchDetails } from '../types';
+import { InventoryItem, Job, JobCostSheet, CostSheetItem, UserProfile, UserRole, InventoryConsumption, InventoryPriceHistory, BranchCode, BRANCHES, getBranchDetails } from '../types';
 import { formatJobNoForExcel, getCleanJobNo } from '../utils';
 import jsPDF from 'jspdf';
 import 'jspdf-autotable';
@@ -16,6 +16,8 @@ interface InventoryProps {
   onlyFinalAssessment?: boolean;
   initialSelectedJobId?: string;
   activeBranch?: BranchCode;
+  currentUser?: UserProfile;
+  isAdmin?: boolean;
   onLogActivity?: (action_type: string, entity_type: string, entity_id: string, details: string, entity_title?: string, previous_data?: any, new_data?: any) => void;
 }
 
@@ -27,8 +29,11 @@ export const Inventory: React.FC<InventoryProps> = ({
   onlyFinalAssessment = false,
   initialSelectedJobId,
   activeBranch = 'UAE',
+  currentUser,
+  isAdmin = false,
   onLogActivity
 }) => {
+  const canReversePurchase = isAdmin || currentUser?.role === UserRole.ADMIN;
   const [viewMode, setViewMode] = useState<'inventory' | 'costing'>(initialSelectedJobId ? 'costing' : 'inventory');
   
   // --- Inventory Master State ---
@@ -83,6 +88,12 @@ export const Inventory: React.FC<InventoryProps> = ({
   const [purchaseDate, setPurchaseDate] = useState<string>(new Date().toISOString().split('T')[0]);
   const [purchases, setPurchases] = useState<Record<number, any[]>>({});
   const [showPurchaseHistory, setShowPurchaseHistory] = useState<number | null>(null);
+  
+  // Purchase Reversal State (Admin only)
+  const [reversePurchaseTarget, setReversePurchaseTarget] = useState<{ purchase: any; item: InventoryItem } | null>(null);
+  const [isReversingPurchase, setIsReversingPurchase] = useState(false);
+  const [showAllPurchasesModal, setShowAllPurchasesModal] = useState(false);
+  const [purchaseSearchTerm, setPurchaseSearchTerm] = useState('');
   
   // Report State
   const [reportStartDate, setReportStartDate] = useState<string>(new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0]);
@@ -605,6 +616,72 @@ export const Inventory: React.FC<InventoryProps> = ({
     }
   };
 
+  const handleExecutePurchaseReversal = async () => {
+    if (!reversePurchaseTarget) return;
+    const { purchase, item } = reversePurchaseTarget;
+    setIsReversingPurchase(true);
+
+    try {
+      const qty = Number(purchase.quantity) || 0;
+      const currentItem = items.find(i => Number(i.id) === Number(item.id)) || item;
+      const newPurchasedStock = Math.max(0, (Number(currentItem.purchased_stock) || 0) - qty);
+      const newStock = Math.max(0, (Number(currentItem.stock) || 0) - qty);
+
+      // 1. Delete purchase record from inventory_purchases
+      const { error: delError } = await supabase
+        .from('inventory_purchases')
+        .delete()
+        .eq('id', purchase.id);
+
+      if (delError) {
+        throw new Error(`Failed to delete purchase record: ${delError.message}`);
+      }
+
+      // 2. Update stock & purchased_stock in inventory_items
+      const { error: itemError } = await supabase
+        .from('inventory_items')
+        .update({
+          purchased_stock: newPurchasedStock,
+          stock: newStock
+        })
+        .eq('id', currentItem.id);
+
+      if (itemError) {
+        throw new Error(`Failed to update item stock: ${itemError.message}`);
+      }
+
+      // 3. Log activity
+      if (onLogActivity) {
+        onLogActivity(
+          'REVERSE_PURCHASE',
+          'INVENTORY',
+          String(currentItem.id),
+          `Admin ${currentUser?.name || 'Admin'} reversed purchase #${purchase.id} of ${qty} ${currentItem.unit || 'units'} for "${currentItem.description}". Stock reduced from ${currentItem.stock} to ${newStock}, Purchased Stock: ${currentItem.purchased_stock} to ${newPurchasedStock}.`,
+          currentItem.description,
+          { stock: currentItem.stock, purchased_stock: currentItem.purchased_stock, purchase },
+          { stock: newStock, purchased_stock: newPurchasedStock }
+        );
+      }
+
+      setNotification({
+        message: `Purchase of ${qty} units successfully reversed for "${currentItem.description}". Stock updated.`,
+        type: 'success'
+      });
+
+      setReversePurchaseTarget(null);
+      await fetchInventory();
+      await fetchPurchases();
+    } catch (err: any) {
+      console.error('Error reversing purchase:', err);
+      setNotification({
+        message: `Error reversing purchase: ${err.message || 'Operation failed'}`,
+        type: 'error'
+      });
+    } finally {
+      setIsReversingPurchase(false);
+    }
+  };
+
   const handleExportExcel = async () => {
     if (items.length === 0) {
         setNotification({ message: "No inventory items found to export.", type: 'error' });
@@ -647,31 +724,30 @@ export const Inventory: React.FC<InventoryProps> = ({
         if (pError) throw pError;
 
         // 4. Prepare Report Data
-        // Filter: Only show items that have been consumed in the selected period
         const reportData = items
             .map(item => {
                 const totalConsumedInRange = consumptionMap.get(item.id) || 0;
                 
-                // User Request: "system will only show to me what has been consumed on start date and end date"
                 if (totalConsumedInRange === 0) return null;
 
                 const totalPurchasedInRange = (rangePurchases || [])
                     .filter(p => Number(p.inventory_id) === Number(item.id))
                     .reduce((sum, p) => sum + Number(p.quantity), 0);
 
-                // Lifetime Consumed (matching UI: (Opening + Purchased) - Stock)
                 const lifetimeConsumed = (Number(item.opening_stock || 0) + Number(item.purchased_stock || 0)) - Number(item.stock || 0);
+                const closingStockPeriod = Math.max(0, (Number(item.opening_stock || 0) + totalPurchasedInRange) - totalConsumedInRange);
 
                 return {
                     'Item Code': item.code || '-',
                     'Description': item.description,
                     'Unit': item.unit,
-                    'Current Rate (Master)': item.price, // Updated Current Rate value
-                    'Opening Stock': item.opening_stock,
+                    'Current Rate (Master)': item.price,
+                    'Opening Stock (1st of Period)': item.opening_stock,
                     'Total Purchased (Period)': totalPurchasedInRange,
                     'Consumed Qty (Period)': totalConsumedInRange,
-                    'Consumed Value (Period)': (totalConsumedInRange * item.price).toFixed(2), // Consumed qty (Period) * Updated Current Rate
-                    'Stock Remaining': item.stock,
+                    'Consumed Value (Period)': (totalConsumedInRange * item.price).toFixed(2),
+                    'Closing Stock (End of Period)': closingStockPeriod,
+                    'Stock Remaining (Live)': item.stock,
                     'Lifetime Consumed (UI)': lifetimeConsumed
                 };
             })
@@ -693,11 +769,12 @@ export const Inventory: React.FC<InventoryProps> = ({
             {wch: 40}, // Description
             {wch: 10}, // Unit
             {wch: 15}, // Current Rate
-            {wch: 15}, // Opening Stock
+            {wch: 22}, // Opening Stock (1st of Period)
             {wch: 20}, // Total Purchased
             {wch: 20}, // Consumed Qty
             {wch: 20}, // Consumed Value
-            {wch: 15}, // Stock Remaining
+            {wch: 22}, // Closing Stock (End of Period)
+            {wch: 18}, // Stock Remaining (Live)
             {wch: 20}  // Lifetime Consumed
         ];
         worksheet['!cols'] = wscols;
@@ -720,6 +797,277 @@ export const Inventory: React.FC<InventoryProps> = ({
         setNotification({ message: "Failed to generate report. Error: " + error.message, type: 'error' });
     } finally {
         setIsExporting(false);
+    }
+  };
+
+  const handleExportMonthlyStockReport = async () => {
+    if (items.length === 0) {
+      setNotification({ message: "No inventory items found to export.", type: 'error' });
+      return;
+    }
+
+    setIsExporting(true);
+    try {
+      // 1. Determine Target Month and Year from reportStartDate (defaulting to current month)
+      const baseDate = reportStartDate ? new Date(reportStartDate) : new Date();
+      const targetYear = baseDate.getFullYear();
+      const targetMonth = baseDate.getMonth() + 1; // 1 to 12
+
+      // Opening date: 1st of the month
+      const firstOfMonth = `${targetYear}-${String(targetMonth).padStart(2, '0')}-01`;
+      // Closing date: End of the month (last calendar day)
+      const lastDayOfMonth = new Date(targetYear, targetMonth, 0).getDate();
+      const endOfMonth = `${targetYear}-${String(targetMonth).padStart(2, '0')}-${String(lastDayOfMonth).padStart(2, '0')}`;
+      const monthLabel = baseDate.toLocaleString('default', { month: 'long', year: 'numeric' });
+
+      // 2. Fetch all Job Cost Sheets
+      const { data: allSheets, error: sError } = await supabase
+        .from('job_cost_sheets')
+        .select('job_id, packing_date, items, manual_items');
+
+      if (sError) throw sError;
+
+      // 3. Fetch all Purchases
+      const { data: allPurchases, error: pError } = await supabase
+        .from('inventory_purchases')
+        .select('*');
+
+      if (pError) throw pError;
+
+      // Pre-calculate per-item purchases and consumptions
+      const purchasesBeforeMap = new Map<number, number>();
+      const purchasesInMonthMap = new Map<number, number>();
+      const purchasesAfterMap = new Map<number, number>();
+
+      (allPurchases || []).forEach(p => {
+        const invId = Number(p.inventory_id);
+        const qty = Number(p.quantity) || 0;
+        const pDate = p.purchase_date || '';
+
+        if (pDate && pDate < firstOfMonth) {
+          purchasesBeforeMap.set(invId, (purchasesBeforeMap.get(invId) || 0) + qty);
+        } else if (pDate && pDate > endOfMonth) {
+          purchasesAfterMap.set(invId, (purchasesAfterMap.get(invId) || 0) + qty);
+        } else {
+          purchasesInMonthMap.set(invId, (purchasesInMonthMap.get(invId) || 0) + qty);
+        }
+      });
+
+      const consumptionBeforeMap = new Map<number, number>();
+      const consumptionInMonthMap = new Map<number, number>();
+      const consumptionAfterMap = new Map<number, number>();
+      const jobConsumptionList: any[] = [];
+
+      (allSheets || []).forEach(sheet => {
+        const pDate = sheet.packing_date || '';
+        const inMonth = pDate >= firstOfMonth && pDate <= endOfMonth;
+
+        if (sheet.items && Array.isArray(sheet.items)) {
+          sheet.items.forEach((item: any) => {
+            const invId = Number(item.inventory_id);
+            const consumed = Math.max(0, (Number(item.issued_qty) || 0) - (Number(item.returned_qty) || 0));
+            if (consumed > 0) {
+              if (pDate && pDate < firstOfMonth) {
+                consumptionBeforeMap.set(invId, (consumptionBeforeMap.get(invId) || 0) + consumed);
+              } else if (pDate && pDate > endOfMonth) {
+                consumptionAfterMap.set(invId, (consumptionAfterMap.get(invId) || 0) + consumed);
+              } else if (inMonth) {
+                consumptionInMonthMap.set(invId, (consumptionInMonthMap.get(invId) || 0) + consumed);
+
+                jobConsumptionList.push({
+                  'Job No.': formatJobNoForExcel(sheet.job_id || ''),
+                  'Packing Date': pDate,
+                  'Item Code': item.code || '-',
+                  'Description': item.description,
+                  'Quantity Used': consumed,
+                  'Unit Price': Number(Number(item.price || 0).toFixed(2)),
+                  'Total Cost': Number((consumed * Number(item.price || 0)).toFixed(2))
+                });
+              }
+            }
+          });
+        }
+      });
+
+      // 4. Calculate for every inventory item: Opening Stock on 1st of month & Closing Stock at end of month
+      let grandTotalOpeningStock = 0;
+      let grandTotalPurchased = 0;
+      let grandTotalAvailable = 0;
+      let grandTotalConsumed = 0;
+      let grandTotalClosingStock = 0;
+      let grandTotalOpeningValue = 0;
+      let grandTotalPurchasedValue = 0;
+      let grandTotalConsumedValue = 0;
+      let grandTotalClosingValue = 0;
+
+      const balanceSheetData: any[] = items.map((item, idx) => {
+        const invId = Number(item.id);
+        const rate = Number(item.price || 0);
+
+        const purchasedInMonth = purchasesInMonthMap.get(invId) || 0;
+        const consumedInMonth = consumptionInMonthMap.get(invId) || 0;
+        const consumedAfter = consumptionAfterMap.get(invId) || 0;
+        const purchasedAfter = purchasesAfterMap.get(invId) || 0;
+
+        const liveStock = Number(item.stock || 0);
+
+        // Closing stock on end of month:
+        // Stock at month-end = liveStock + (consumed after month) - (purchased after month)
+        let closingStock = Math.max(0, liveStock + consumedAfter - purchasedAfter);
+        
+        // Opening stock on 1st of month:
+        // Opening stock (1st) = Closing stock (End) - Purchased in month + Consumed in month
+        let openingStock = Math.max(0, closingStock - purchasedInMonth + consumedInMonth);
+
+        // Double check against item.opening_stock if item has no prior transactions
+        if (purchasesBeforeMap.get(invId) === undefined && consumptionBeforeMap.get(invId) === undefined && openingStock === 0 && (item.opening_stock || 0) > 0 && purchasedInMonth === 0 && consumedInMonth === 0) {
+          openingStock = Number(item.opening_stock);
+          closingStock = openingStock;
+        }
+
+        const totalAvailable = openingStock + purchasedInMonth;
+        const openingValue = Number((openingStock * rate).toFixed(2));
+        const purchasedValue = Number((purchasedInMonth * rate).toFixed(2));
+        const consumedValue = Number((consumedInMonth * rate).toFixed(2));
+        const closingValue = Number((closingStock * rate).toFixed(2));
+
+        grandTotalOpeningStock += openingStock;
+        grandTotalPurchased += purchasedInMonth;
+        grandTotalAvailable += totalAvailable;
+        grandTotalConsumed += consumedInMonth;
+        grandTotalClosingStock += closingStock;
+        grandTotalOpeningValue += openingValue;
+        grandTotalPurchasedValue += purchasedValue;
+        grandTotalConsumedValue += consumedValue;
+        grandTotalClosingValue += closingValue;
+
+        const isCritical = closingStock <= (item.critical_stock || 0);
+
+        return {
+          'No.': idx + 1,
+          'Item Code': item.code || '-',
+          'Material Description': item.description,
+          'Unit': item.unit || 'Pcs',
+          'Unit Price (AED)': Number(rate.toFixed(2)),
+          'Opening Stock (1st of Month)': openingStock,
+          'Purchased Stock (In Month)': purchasedInMonth,
+          'Total Available Stock': totalAvailable,
+          'Consumed Stock (In Month)': consumedInMonth,
+          'Closing Stock (End of Month)': closingStock,
+          'Opening Value (AED)': openingValue,
+          'Purchased Value (AED)': purchasedValue,
+          'Consumed Value (AED)': consumedValue,
+          'Closing Value (AED)': closingValue,
+          'Critical Level': item.critical_stock || 0,
+          'Stock Health': isCritical ? 'CRITICAL - REORDER' : 'HEALTHY'
+        };
+      });
+
+      // Add Grand Total Row
+      balanceSheetData.push({
+        'No.': '',
+        'Item Code': 'GRAND TOTAL',
+        'Material Description': `All ${items.length} Materials Combined`,
+        'Unit': '',
+        'Unit Price (AED)': '',
+        'Opening Stock (1st of Month)': grandTotalOpeningStock,
+        'Purchased Stock (In Month)': grandTotalPurchased,
+        'Total Available Stock': grandTotalAvailable,
+        'Consumed Stock (In Month)': grandTotalConsumed,
+        'Closing Stock (End of Month)': grandTotalClosingStock,
+        'Opening Value (AED)': Number(grandTotalOpeningValue.toFixed(2)),
+        'Purchased Value (AED)': Number(grandTotalPurchasedValue.toFixed(2)),
+        'Consumed Value (AED)': Number(grandTotalConsumedValue.toFixed(2)),
+        'Closing Value (AED)': Number(grandTotalClosingValue.toFixed(2)),
+        'Critical Level': '',
+        'Stock Health': ''
+      });
+
+      // Sheet 2: Executive Monthly Summary
+      const summarySheetData = [
+        { 'Metric': 'Report Title', 'Details': 'Monthly Inventory Opening & Closing Stock Reconciliation' },
+        { 'Metric': 'Hub / Branch', 'Details': `${BRANCHES[activeBranch]?.name || activeBranch} (${activeBranch})` },
+        { 'Metric': 'Target Month', 'Details': monthLabel },
+        { 'Metric': 'Period Covered', 'Details': `1st of Month (${firstOfMonth}) to End of Month (${endOfMonth})` },
+        { 'Metric': 'Total Materials Managed', 'Details': items.length },
+        { 'Metric': 'Total Opening Stock Valuation', 'Details': `${grandTotalOpeningValue.toLocaleString(undefined, { minimumFractionDigits: 2 })} AED` },
+        { 'Metric': 'Total Purchased Valuation (In Month)', 'Details': `${grandTotalPurchasedValue.toLocaleString(undefined, { minimumFractionDigits: 2 })} AED` },
+        { 'Metric': 'Total Consumed Material Cost (In Month)', 'Details': `${grandTotalConsumedValue.toLocaleString(undefined, { minimumFractionDigits: 2 })} AED` },
+        { 'Metric': 'Total Closing Stock Valuation (End of Month)', 'Details': `${grandTotalClosingValue.toLocaleString(undefined, { minimumFractionDigits: 2 })} AED` },
+        { 'Metric': 'Net Stock Value Variance', 'Details': `${(grandTotalClosingValue - grandTotalOpeningValue).toLocaleString(undefined, { minimumFractionDigits: 2 })} AED` },
+        { 'Metric': 'Generated On', 'Details': new Date().toLocaleString() },
+        { 'Metric': 'Generated By', 'Details': currentUser?.name || 'Administrator' }
+      ];
+
+      // Build Workbook
+      const workbook = XLSX.utils.book_new();
+
+      // 1. Monthly Stock Balance Sheet
+      const worksheet1 = XLSX.utils.json_to_sheet(balanceSheetData);
+      worksheet1['!cols'] = [
+        { wch: 6 },  // No.
+        { wch: 15 }, // Item Code
+        { wch: 38 }, // Material Description
+        { wch: 10 }, // Unit
+        { wch: 16 }, // Unit Price (AED)
+        { wch: 26 }, // Opening Stock (1st of Month)
+        { wch: 24 }, // Purchased Stock (In Month)
+        { wch: 22 }, // Total Available Stock
+        { wch: 24 }, // Consumed Stock (In Month)
+        { wch: 26 }, // Closing Stock (End of Month)
+        { wch: 20 }, // Opening Value (AED)
+        { wch: 20 }, // Purchased Value (AED)
+        { wch: 22 }, // Consumed Value (AED)
+        { wch: 20 }, // Closing Value (AED)
+        { wch: 14 }, // Critical Level
+        { wch: 22 }  // Stock Health
+      ];
+      XLSX.utils.book_append_sheet(workbook, worksheet1, "Monthly Stock Balance");
+
+      // 2. Executive Summary Sheet
+      const worksheet2 = XLSX.utils.json_to_sheet(summarySheetData);
+      worksheet2['!cols'] = [
+        { wch: 35 },
+        { wch: 45 }
+      ];
+      XLSX.utils.book_append_sheet(workbook, worksheet2, "Executive Summary");
+
+      // 3. Operational Consumption Details
+      if (jobConsumptionList.length > 0) {
+        const worksheet3 = XLSX.utils.json_to_sheet(jobConsumptionList);
+        worksheet3['!cols'] = [
+          { wch: 18 }, // Job No.
+          { wch: 15 }, // Packing Date
+          { wch: 15 }, // Item Code
+          { wch: 35 }, // Description
+          { wch: 16 }, // Quantity Used
+          { wch: 14 }, // Unit Price
+          { wch: 16 }  // Total Cost
+        ];
+        XLSX.utils.book_append_sheet(workbook, worksheet3, "Job Consumption Details");
+      }
+
+      // Download file
+      const excelBuffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' });
+      const blob = new Blob([excelBuffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;charset=UTF-8' });
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.setAttribute('download', `Monthly_Stock_Report_${activeBranch || 'UAE'}_${targetYear}_${String(targetMonth).padStart(2, '0')}.xlsx`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.URL.revokeObjectURL(url);
+
+      setNotification({
+        message: `Monthly Stock Report exported for ${monthLabel} (1st of month to end of month).`,
+        type: 'success'
+      });
+    } catch (error: any) {
+      console.error("Monthly Stock Report Export Failed:", error);
+      setNotification({ message: "Failed to generate monthly report: " + error.message, type: 'error' });
+    } finally {
+      setIsExporting(false);
     }
   };
 
@@ -932,9 +1280,32 @@ export const Inventory: React.FC<InventoryProps> = ({
 
       const reportData: any[] = [];
 
+      // Data structure for the ready-pivot sheet (grouped by job number and material description)
+      interface PivotMaterialItem {
+        code: string;
+        description: string;
+        qty: number;
+        rate: number;
+        totalCost: number;
+      }
+
+      interface JobPivotGroup {
+        jobNo: string;
+        clientName: string;
+        packingDate: string;
+        category: string;
+        cbm: number;
+        materials: Map<string, PivotMaterialItem>;
+        totalQty: number;
+        totalCost: number;
+      }
+
+      const jobPivotMap = new Map<string, JobPivotGroup>();
+
       sheets.forEach((sheet: JobCostSheet) => {
         const job = findJobForSheet(sheet.job_id, allKnownJobs);
         const rawJobNo = job?.id || sheet.job_id;
+        // Clean job number removing WH, AE, KSA, QAT and any day/part suffixes
         const cleanJobNo = formatJobNoForExcel(rawJobNo);
         
         let clientName = getShipperDisplayName(job, sheet);
@@ -958,6 +1329,27 @@ export const Inventory: React.FC<InventoryProps> = ({
           if (costingEndDate && sheetDate > costingEndDate) return;
         }
 
+        const category = sheet.job_category || (job?.is_warehouse_activity ? 'Warehouse' : job?.main_category) || '-';
+        const cbm = sheet.cbm || job?.volume_cbm || 0;
+
+        // Initialize or get JobPivotGroup for Sheet 2 ready-pivot
+        if (!jobPivotMap.has(cleanJobNo)) {
+          jobPivotMap.set(cleanJobNo, {
+            jobNo: cleanJobNo,
+            clientName,
+            packingDate: sheetDate || '-',
+            category,
+            cbm,
+            materials: new Map<string, PivotMaterialItem>(),
+            totalQty: 0,
+            totalCost: 0
+          });
+        }
+        const jobGroup = jobPivotMap.get(cleanJobNo)!;
+        if (clientName !== 'N/A' && jobGroup.clientName === 'N/A') {
+          jobGroup.clientName = clientName;
+        }
+
         // Standard Inventory Items
         (sheet.items || []).forEach((item: CostSheetItem) => {
           const consumed = Math.max(0, Number(item.issued_qty || 0) - Number(item.returned_qty || 0));
@@ -966,46 +1358,84 @@ export const Inventory: React.FC<InventoryProps> = ({
             const currentPrice = itemPrices[0]?.price || item.price;
             const previousPrice = itemPrices[1]?.price || '-';
             const changeDates = itemPrices.map(ph => ph.effective_date).join(', ');
+            const cost = Number((consumed * Number(item.price || 0)).toFixed(2));
 
+            // Detailed row for Sheet 1
             reportData.push({
               'Job No.': cleanJobNo,
               'Packing Date': sheetDate || '-',
               'Date Range': `${costingStartDate} to ${costingEndDate}`,
               'Client Name': clientName,
-              'Category': sheet.job_category || (job?.is_warehouse_activity ? 'Warehouse' : job?.main_category) || '-',
-              'CBM': sheet.cbm || job?.volume_cbm || 0,
+              'Category': category,
+              'CBM': cbm,
               'Item Code': item.code || '-',
               'Product Description': item.description,
               'Qty Consumed': consumed,
-              'Rate': item.price,
-              'Qty Consumed X rate': (consumed * item.price).toFixed(2),
+              'Rate': Number(Number(item.price || 0).toFixed(2)),
+              'Qty Consumed X rate': cost,
               'Previous Price': previousPrice,
               'Current Update Price': currentPrice,
               'Dates when it change': changeDates || 'No changes'
             });
+
+            // Group by description for Sheet 2 ready-pivot
+            const descKey = (item.description || 'Standard Material').trim();
+            const existingMat = jobGroup.materials.get(descKey);
+            if (existingMat) {
+              existingMat.qty += consumed;
+              existingMat.totalCost += cost;
+              existingMat.rate = existingMat.qty > 0 ? Number((existingMat.totalCost / existingMat.qty).toFixed(2)) : Number(item.price || 0);
+            } else {
+              jobGroup.materials.set(descKey, {
+                code: item.code || '-',
+                description: descKey,
+                qty: consumed,
+                rate: Number(Number(item.price || 0).toFixed(2)),
+                totalCost: cost
+              });
+            }
           }
         });
 
         // Manual Items
         (sheet.manual_items || []).forEach((mItem: any) => {
-          const cost = Number(mItem.cost || 0);
+          const cost = Number(Number(mItem.cost || 0).toFixed(2));
           if (cost > 0 || (mItem.description && mItem.description.trim() !== '')) {
+            const descKey = (mItem.description || 'Manual Item').trim();
+
+            // Detailed row for Sheet 1
             reportData.push({
               'Job No.': cleanJobNo,
               'Packing Date': sheetDate || '-',
               'Date Range': `${costingStartDate} to ${costingEndDate}`,
               'Client Name': clientName,
-              'Category': sheet.job_category || (job?.is_warehouse_activity ? 'Warehouse' : job?.main_category) || '-',
-              'CBM': sheet.cbm || job?.volume_cbm || 0,
+              'Category': category,
+              'CBM': cbm,
               'Item Code': 'MANUAL',
-              'Product Description': mItem.description || 'Manual Item',
+              'Product Description': descKey,
               'Qty Consumed': 1,
               'Rate': cost,
-              'Qty Consumed X rate': cost.toFixed(2),
+              'Qty Consumed X rate': cost,
               'Previous Price': '-',
               'Current Update Price': cost,
               'Dates when it change': 'Manual Item'
             });
+
+            // Group by description for Sheet 2 ready-pivot
+            const existingMat = jobGroup.materials.get(descKey);
+            if (existingMat) {
+              existingMat.qty += 1;
+              existingMat.totalCost += cost;
+              existingMat.rate = existingMat.qty > 0 ? Number((existingMat.totalCost / existingMat.qty).toFixed(2)) : cost;
+            } else {
+              jobGroup.materials.set(descKey, {
+                code: 'MANUAL',
+                description: descKey,
+                qty: 1,
+                rate: cost,
+                totalCost: cost
+              });
+            }
           }
         });
       });
@@ -1018,11 +1448,94 @@ export const Inventory: React.FC<InventoryProps> = ({
         return;
       }
 
-      const worksheet = XLSX.utils.json_to_sheet(reportData);
-      const workbook = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(workbook, worksheet, "Materials Used");
+      // Generate Ready Pivot sheet data (Sheet 2) and Flat Pivot data (Sheet 3)
+      const pivotReportData: any[] = [];
+      const flatPivotData: any[] = [];
+      let grandTotalUsedMaterials = 0;
+      let grandTotalMaterialsCost = 0;
 
-      const wscols = [
+      // Filter to jobs with consumed materials
+      const activeJobGroups = Array.from(jobPivotMap.values()).filter(g => g.materials.size > 0);
+
+      activeJobGroups.forEach(group => {
+        let jobTotalQty = 0;
+        let jobTotalCost = 0;
+        const matList = Array.from(group.materials.values());
+
+        // Sort materials alphabetically by description
+        matList.sort((a, b) => a.description.localeCompare(b.description));
+
+        // Rows for each material used on this 1 job number
+        matList.forEach(mat => {
+          jobTotalQty += mat.qty;
+          jobTotalCost += mat.totalCost;
+
+          const rowData = {
+            'Job No.': group.jobNo,
+            'Client Name': group.clientName,
+            'Packing Date': group.packingDate,
+            'Category': group.category,
+            'Material Description': mat.description,
+            'Item Code': mat.code,
+            'Total Qty Used': mat.qty,
+            'Unit Rate': Number(mat.rate.toFixed(2)),
+            'Total Material Cost': Number(mat.totalCost.toFixed(2))
+          };
+
+          pivotReportData.push(rowData);
+          flatPivotData.push(rowData);
+        });
+
+        grandTotalUsedMaterials += jobTotalQty;
+        grandTotalMaterialsCost += jobTotalCost;
+
+        // Subtotal row for this 1 job number showing number total of used materials and total cost
+        pivotReportData.push({
+          'Job No.': `Total - ${group.jobNo}`,
+          'Client Name': group.clientName,
+          'Packing Date': '',
+          'Category': '',
+          'Material Description': `Job Subtotal (${matList.length} ${matList.length === 1 ? 'material' : 'materials'})`,
+          'Item Code': '',
+          'Total Qty Used': jobTotalQty,
+          'Unit Rate': '',
+          'Total Material Cost': Number(jobTotalCost.toFixed(2))
+        });
+
+        // Blank row for clean visual separation between jobs
+        pivotReportData.push({
+          'Job No.': '',
+          'Client Name': '',
+          'Packing Date': '',
+          'Category': '',
+          'Material Description': '',
+          'Item Code': '',
+          'Total Qty Used': '',
+          'Unit Rate': '',
+          'Total Material Cost': ''
+        });
+      });
+
+      // Append Grand Total Row at bottom of Sheet 2
+      if (activeJobGroups.length > 0) {
+        pivotReportData.push({
+          'Job No.': 'GRAND TOTAL',
+          'Client Name': `All Jobs Combined (${activeJobGroups.length} Jobs)`,
+          'Packing Date': `${costingStartDate} to ${costingEndDate}`,
+          'Category': '',
+          'Material Description': 'All Materials Combined',
+          'Item Code': '',
+          'Total Qty Used': grandTotalUsedMaterials,
+          'Unit Rate': '',
+          'Total Material Cost': Number(grandTotalMaterialsCost.toFixed(2))
+        });
+      }
+
+      const workbook = XLSX.utils.book_new();
+
+      // Sheet 1: Detailed Materials Used
+      const worksheet1 = XLSX.utils.json_to_sheet(reportData);
+      worksheet1['!cols'] = [
         { wch: 15 }, // Job No.
         { wch: 15 }, // Packing Date
         { wch: 25 }, // Date Range
@@ -1038,7 +1551,37 @@ export const Inventory: React.FC<InventoryProps> = ({
         { wch: 18 }, // Current Update Price
         { wch: 25 }  // Dates when it change
       ];
-      worksheet['!cols'] = wscols;
+      XLSX.utils.book_append_sheet(workbook, worksheet1, "Materials Used");
+
+      // Sheet 2: Ready Pivot (Job Material Pivot)
+      const worksheet2 = XLSX.utils.json_to_sheet(pivotReportData);
+      worksheet2['!cols'] = [
+        { wch: 20 }, // Job No.
+        { wch: 28 }, // Client Name
+        { wch: 15 }, // Packing Date
+        { wch: 18 }, // Category
+        { wch: 42 }, // Material Description
+        { wch: 15 }, // Item Code
+        { wch: 18 }, // Total Qty Used
+        { wch: 14 }, // Unit Rate
+        { wch: 22 }  // Total Material Cost
+      ];
+      XLSX.utils.book_append_sheet(workbook, worksheet2, "Job Material Pivot");
+
+      // Sheet 3: Flat Pivot Table Data Source
+      const worksheet3 = XLSX.utils.json_to_sheet(flatPivotData);
+      worksheet3['!cols'] = [
+        { wch: 18 }, // Job No.
+        { wch: 28 }, // Client Name
+        { wch: 15 }, // Packing Date
+        { wch: 18 }, // Category
+        { wch: 42 }, // Material Description
+        { wch: 15 }, // Item Code
+        { wch: 18 }, // Total Qty Used
+        { wch: 14 }, // Unit Rate
+        { wch: 22 }  // Total Material Cost
+      ];
+      XLSX.utils.book_append_sheet(workbook, worksheet3, "Pivot Table Data");
 
       const excelBuffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' });
       const blob = new Blob([excelBuffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;charset=UTF-8' });
@@ -1880,38 +2423,86 @@ export const Inventory: React.FC<InventoryProps> = ({
         <div className="flex flex-wrap items-center gap-3">
             {viewMode === 'inventory' && (
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 bg-white p-2 rounded-2xl border border-slate-200 shadow-sm w-full lg:w-auto">
-                <div className="flex items-center gap-2 px-3 sm:border-r border-slate-100 py-1 sm:py-0">
+                <div className="flex items-center gap-2 px-3 sm:border-r border-slate-100 py-1 sm:py-0 flex-wrap">
                     <Calendar className="w-4 h-4 text-slate-400 shrink-0" />
                     <input 
                         type="date" 
                         value={reportStartDate}
                         onChange={(e) => setReportStartDate(e.target.value)}
-                        className="text-[10px] font-black text-slate-600 outline-none bg-transparent"
+                        className="text-[10px] font-black text-slate-600 outline-none bg-transparent cursor-pointer"
+                        title="Start Date (1st of Month)"
                     />
                     <span className="text-slate-300 text-[10px] font-bold">to</span>
                     <input 
                         type="date" 
                         value={reportEndDate}
                         onChange={(e) => setReportEndDate(e.target.value)}
-                        className="text-[10px] font-black text-slate-600 outline-none bg-transparent"
+                        className="text-[10px] font-black text-slate-600 outline-none bg-transparent cursor-pointer"
+                        title="End Date (Month End)"
                     />
+                    <div className="hidden xl:flex items-center gap-1 pl-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const now = new Date();
+                          const start = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
+                          const end = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0];
+                          setReportStartDate(start);
+                          setReportEndDate(end);
+                        }}
+                        className="text-[9px] font-bold text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 px-2 py-1 rounded-lg transition-colors cursor-pointer"
+                      >
+                        This Month
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const now = new Date();
+                          const start = new Date(now.getFullYear(), now.getMonth() - 1, 1).toISOString().split('T')[0];
+                          const end = new Date(now.getFullYear(), now.getMonth(), 0).toISOString().split('T')[0];
+                          setReportStartDate(start);
+                          setReportEndDate(end);
+                        }}
+                        className="text-[9px] font-bold text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 px-2 py-1 rounded-lg transition-colors cursor-pointer"
+                      >
+                        Last Month
+                      </button>
+                    </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <button 
                       onClick={handleExportExcel}
                       disabled={isExporting}
-                      className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-emerald-600 text-white px-4 py-2.5 rounded-xl text-[9px] font-black uppercase tracking-widest hover:bg-emerald-700 transition-all disabled:opacity-50 active:scale-95 shadow-lg shadow-emerald-100"
+                      title="Export consumption & stock period report on Excel"
+                      className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 bg-emerald-600 text-white px-3.5 py-2.5 rounded-xl text-[9px] font-black uppercase tracking-widest hover:bg-emerald-700 transition-all disabled:opacity-50 active:scale-95 shadow-lg shadow-emerald-100 cursor-pointer"
                   >
                       {isExporting ? <Loader2 className="w-3 h-3 animate-spin" /> : <FileDown className="w-3 h-3" />}
-                      Export
+                      <span>Export</span>
+                  </button>
+                  <button 
+                      onClick={handleExportMonthlyStockReport}
+                      disabled={isExporting}
+                      title="Export Monthly Opening & Closing Stock Report (1st of month to month-end)"
+                      className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 bg-indigo-600 text-white px-3.5 py-2.5 rounded-xl text-[9px] font-black uppercase tracking-widest hover:bg-indigo-700 transition-all disabled:opacity-50 active:scale-95 shadow-lg shadow-indigo-100 cursor-pointer"
+                  >
+                      {isExporting ? <Loader2 className="w-3 h-3 animate-spin" /> : <FileSpreadsheet className="w-3.5 h-3.5" />}
+                      <span>Monthly Stock</span>
                   </button>
                   <button 
                       onClick={handleExportOutsourceExcel}
                       disabled={isExporting}
-                      className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-blue-600 text-white px-4 py-2.5 rounded-xl text-[9px] font-black uppercase tracking-widest hover:bg-blue-700 transition-all disabled:opacity-50 active:scale-95 shadow-lg shadow-blue-100"
+                      className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 bg-blue-600 text-white px-3.5 py-2.5 rounded-xl text-[9px] font-black uppercase tracking-widest hover:bg-blue-700 transition-all disabled:opacity-50 active:scale-95 shadow-lg shadow-blue-100 cursor-pointer"
                   >
                       {isExporting ? <Loader2 className="w-3 h-3 animate-spin" /> : <ClipboardList className="w-3 h-3" />}
-                      Labour
+                      <span>Labour</span>
+                  </button>
+                  <button 
+                      onClick={() => setShowAllPurchasesModal(true)}
+                      title="View all purchase records and manage reversals"
+                      className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 bg-slate-900 text-white px-3.5 py-2.5 rounded-xl text-[9px] font-black uppercase tracking-widest hover:bg-slate-800 transition-all active:scale-95 shadow-md shadow-slate-900/10 cursor-pointer"
+                  >
+                      <History className="w-3.5 h-3.5 text-indigo-400" />
+                      <span>Purchases Log</span>
                   </button>
                 </div>
               </div>
@@ -2258,13 +2849,32 @@ export const Inventory: React.FC<InventoryProps> = ({
                                 )}
                             </div>
                             {showPurchaseHistory === item.id && purchases[item.id] && (
-                                <div className="absolute z-50 mt-2 w-48 bg-white border border-slate-200 rounded-xl shadow-2xl p-3 text-left animate-in fade-in zoom-in-95 duration-200">
-                                    <h4 className="text-[9px] font-bold text-slate-400 uppercase mb-2 border-b pb-1 tracking-widest">Purchase History</h4>
-                                    <div className="max-h-32 overflow-y-auto space-y-1.5 custom-scrollbar pr-1">
+                                <div className="absolute z-50 mt-2 w-64 bg-white border border-slate-200 rounded-2xl shadow-2xl p-3.5 text-left animate-in fade-in zoom-in-95 duration-200">
+                                    <div className="flex items-center justify-between border-b border-slate-100 pb-2 mb-2">
+                                        <h4 className="text-[10px] font-black text-slate-500 uppercase tracking-wider">Purchase History</h4>
+                                        <span className="text-[9px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-full">{purchases[item.id].length} records</span>
+                                    </div>
+                                    <div className="max-h-48 overflow-y-auto space-y-2 custom-scrollbar pr-1">
                                         {purchases[item.id].map((p: any) => (
-                                            <div key={p.id} className="flex justify-between text-[10px] text-slate-600 font-medium">
-                                                <span>{p.purchase_date}</span>
-                                                <span className="font-bold text-blue-600">+{p.quantity}</span>
+                                            <div key={p.id} className="flex items-center justify-between text-[11px] p-2 rounded-xl bg-slate-50 border border-slate-100/80">
+                                                <div className="flex flex-col">
+                                                    <span className="font-semibold text-slate-700 text-[10px]">{p.purchase_date}</span>
+                                                    <span className="font-black text-blue-600">+{p.quantity} {item.unit || 'units'}</span>
+                                                </div>
+                                                {canReversePurchase && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            setReversePurchaseTarget({ purchase: p, item });
+                                                        }}
+                                                        className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-lg text-[9px] font-black uppercase tracking-wider flex items-center gap-1 transition-all shadow-2xs border border-rose-200/60 cursor-pointer"
+                                                        title="Reverse / Undo this purchase (Admin Only)"
+                                                    >
+                                                        <RotateCcw className="w-2.5 h-2.5 text-rose-600" />
+                                                        <span>Reverse</span>
+                                                    </button>
+                                                )}
                                             </div>
                                         ))}
                                     </div>
@@ -3506,6 +4116,247 @@ export const Inventory: React.FC<InventoryProps> = ({
                 className="w-full md:w-auto px-10 py-4 bg-slate-900 text-white font-black uppercase text-xs tracking-widest rounded-2xl hover:bg-slate-800 hover:shadow-xl hover:-translate-y-1 transition-all active:translate-y-0"
               >
                 Close Summary
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Purchase Reversal Confirmation Modal (Admin only) */}
+      {reversePurchaseTarget && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[110] flex items-center justify-center p-4 animate-in fade-in duration-200">
+          <div className="bg-white rounded-[2rem] w-full max-w-lg shadow-2xl overflow-hidden border border-slate-100 flex flex-col scale-in-center">
+            <div className="p-6 bg-gradient-to-r from-rose-50 to-amber-50 border-b border-rose-100 flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shadow-md shadow-rose-200">
+                  <RotateCcw className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-800 tracking-tight flex items-center gap-2">
+                    Reverse Material Purchase
+                  </h3>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-rose-600">
+                    Administrator Privilege
+                  </span>
+                </div>
+              </div>
+              <button 
+                onClick={() => setReversePurchaseTarget(null)}
+                className="p-2 hover:bg-white/80 rounded-xl text-slate-400 hover:text-slate-600 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Item</span>
+                  <span className="text-xs font-black text-slate-800">{reversePurchaseTarget.item.description}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Item Code</span>
+                  <span className="text-xs font-mono font-bold text-slate-600">{reversePurchaseTarget.item.code || '-'}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Purchase Date</span>
+                  <span className="text-xs font-bold text-slate-700">{reversePurchaseTarget.purchase.purchase_date}</span>
+                </div>
+                <div className="flex items-center justify-between border-t border-slate-200/60 pt-2">
+                  <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">Quantity to Deduct</span>
+                  <span className="text-sm font-black text-rose-600">-{reversePurchaseTarget.purchase.quantity} {reversePurchaseTarget.item.unit || 'units'}</span>
+                </div>
+              </div>
+
+              {/* Stock Impact Preview */}
+              <div className="grid grid-cols-2 gap-3 p-4 bg-rose-50/50 rounded-2xl border border-rose-100">
+                <div>
+                  <span className="text-[10px] font-black uppercase text-slate-400 block mb-0.5">Current Stock</span>
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="text-lg font-black text-slate-800">{reversePurchaseTarget.item.stock}</span>
+                    <span className="text-xs font-bold text-slate-400">→</span>
+                    <span className="text-lg font-black text-rose-600">
+                      {Math.max(0, reversePurchaseTarget.item.stock - reversePurchaseTarget.purchase.quantity)}
+                    </span>
+                  </div>
+                </div>
+                <div>
+                  <span className="text-[10px] font-black uppercase text-slate-400 block mb-0.5">Purchased Stock</span>
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="text-lg font-black text-blue-600">{reversePurchaseTarget.item.purchased_stock}</span>
+                    <span className="text-xs font-bold text-slate-400">→</span>
+                    <span className="text-lg font-black text-slate-800">
+                      {Math.max(0, reversePurchaseTarget.item.purchased_stock - reversePurchaseTarget.purchase.quantity)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {reversePurchaseTarget.item.stock < reversePurchaseTarget.purchase.quantity && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-800 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+                  <span>
+                    Current stock is lower than this purchase quantity (material has already been partially consumed). Reversing will set current stock to 0.
+                  </span>
+                </div>
+              )}
+
+              <p className="text-xs text-slate-500 font-medium">
+                Are you sure you want to reverse this purchase? This will permanently delete the purchase record from the database and reduce stock accordingly.
+              </p>
+            </div>
+
+            <div className="p-6 bg-slate-50/80 border-t border-slate-100 flex items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setReversePurchaseTarget(null)}
+                disabled={isReversingPurchase}
+                className="px-5 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider text-slate-600 hover:bg-slate-200 transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleExecutePurchaseReversal}
+                disabled={isReversingPurchase}
+                className="px-6 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-2 transition-all shadow-lg shadow-rose-200 disabled:opacity-50 cursor-pointer"
+              >
+                {isReversingPurchase ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />}
+                <span>{isReversingPurchase ? 'Reversing...' : 'Confirm Reversal'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* All Purchases Audit & Reversals Modal */}
+      {showAllPurchasesModal && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[105] flex items-center justify-center p-4 animate-in fade-in duration-200">
+          <div className="bg-white rounded-[2rem] w-full max-w-4xl max-h-[85vh] shadow-2xl overflow-hidden border border-slate-100 flex flex-col scale-in-center">
+            <div className="p-6 sm:p-8 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white">
+              <div className="flex items-center gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-indigo-50 flex items-center justify-center text-indigo-600">
+                  <History className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="text-xl font-black text-slate-900 leading-none">
+                    Inventory Purchases Audit Log
+                  </h3>
+                  <p className="text-slate-400 text-xs font-bold mt-1 uppercase tracking-wider">
+                    {BRANCHES[activeBranch]?.name || activeBranch} Hub • All Recorded Material Inflows
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-3">
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    placeholder="Search item or date..."
+                    value={purchaseSearchTerm}
+                    onChange={(e) => setPurchaseSearchTerm(e.target.value)}
+                    className="pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 outline-none focus:border-indigo-500 w-48 sm:w-64"
+                  />
+                </div>
+                <button
+                  onClick={() => setShowAllPurchasesModal(false)}
+                  className="p-2.5 hover:bg-slate-100 rounded-xl text-slate-400 hover:text-slate-600 transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6 sm:p-8 custom-scrollbar bg-slate-50/50">
+              {(() => {
+                const allList: Array<{ purchase: any; item: InventoryItem }> = [];
+                items.forEach(item => {
+                  const itemPurchases = purchases[item.id] || [];
+                  itemPurchases.forEach(p => {
+                    allList.push({ purchase: p, item });
+                  });
+                });
+
+                allList.sort((a, b) => (b.purchase.purchase_date || '').localeCompare(a.purchase.purchase_date || ''));
+
+                const filtered = allList.filter(({ purchase, item }) => {
+                  const term = purchaseSearchTerm.toLowerCase();
+                  if (!term) return true;
+                  return (
+                    (item.description || '').toLowerCase().includes(term) ||
+                    (item.code || '').toLowerCase().includes(term) ||
+                    (purchase.purchase_date || '').includes(term)
+                  );
+                });
+
+                if (filtered.length === 0) {
+                  return (
+                    <div className="text-center py-16">
+                      <div className="w-16 h-16 bg-slate-100 rounded-2xl flex items-center justify-center mx-auto mb-4 text-slate-300">
+                        <Package className="w-8 h-8" />
+                      </div>
+                      <p className="text-xs font-black text-slate-400 uppercase tracking-widest">
+                        {allList.length === 0 ? 'No purchases have been recorded yet.' : 'No purchases match your search.'}
+                      </p>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="space-y-2.5">
+                    {filtered.map(({ purchase, item }) => (
+                      <div 
+                        key={purchase.id}
+                        className="bg-white p-4 rounded-2xl border border-slate-200/80 hover:border-indigo-300 transition-all shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 group"
+                      >
+                        <div className="flex items-center gap-3.5">
+                          <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 font-black text-xs flex items-center justify-center shrink-0">
+                            +{purchase.quantity}
+                          </div>
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-black text-slate-800">{item.description}</span>
+                              <span className="text-[10px] font-mono font-bold text-slate-500 bg-slate-100 px-2 py-0.5 rounded">
+                                {item.code || '-'}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-3 text-[11px] text-slate-400 font-bold mt-1">
+                              <span>Date: <strong className="text-slate-600">{purchase.purchase_date}</strong></span>
+                              <span>•</span>
+                              <span>Current Stock: <strong className="text-slate-700">{item.stock} {item.unit}</strong></span>
+                              <span>•</span>
+                              <span>Total Purchased: <strong className="text-blue-600">{item.purchased_stock}</strong></span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {canReversePurchase && (
+                          <button
+                            type="button"
+                            onClick={() => setReversePurchaseTarget({ purchase, item })}
+                            className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition-all border border-rose-200/80 cursor-pointer self-start sm:self-auto shrink-0 shadow-2xs"
+                            title="Reverse this purchase (Admin Only)"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5 text-rose-600" />
+                            <span>Reverse Purchase</span>
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
+            </div>
+
+            <div className="p-6 bg-white border-t border-slate-100 flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-400">
+                {canReversePurchase ? 'Admins can reverse any purchase to deduct stock and update records.' : 'Purchase history audit log.'}
+              </span>
+              <button
+                onClick={() => setShowAllPurchasesModal(false)}
+                className="px-6 py-2.5 bg-slate-900 text-white font-black uppercase text-xs tracking-wider rounded-xl hover:bg-slate-800 transition-all cursor-pointer"
+              >
+                Close
               </button>
             </div>
           </div>

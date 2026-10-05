@@ -3501,6 +3501,8 @@ const App: React.FC = () => {
                 initialSelectedJobId={costingJobId}
                 onLogActivity={logActivity}
                 activeBranch={activeBranch || 'UAE'}
+                currentUser={currentUser}
+                isAdmin={currentUser.role === UserRole.ADMIN}
               />
             )}
             {activeTab === 'tracking' && <TrackingView jobs={jobs} onUpdateJob={handleUpdateJob} logo={settings.company_logo} />}

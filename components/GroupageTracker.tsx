@@ -1613,8 +1613,8 @@ export const GroupageTracker: React.FC<GroupageTrackerProps> = ({ currentUser, a
 
             <form onSubmit={handleShipperSubmit} className="p-6 space-y-4">
               {editingEntryId && shipperEntries.find(s => s.id === editingEntryId)?.status === 'Grouped' && (
-                <div className="p-3 bg-amber-50 border border-amber-200 text-amber-800 text-[11px] rounded-xl font-medium">
-                  ⚠️ This cargo shipment is already grouped. You can modify any details (including Job No. and Packing Date); changes will be saved while preserving the container consolidated link.
+                <div className="p-2.5 bg-amber-50 border border-amber-200 text-amber-800 text-[11px] rounded-xl font-bold flex items-center gap-1.5">
+                  <span>Grouped Shipment • Container consolidation link preserved</span>
                 </div>
               )}
               <div className="grid grid-cols-2 gap-4">
