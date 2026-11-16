@@ -592,6 +592,8 @@ export interface NightPatrollingRound {
   title: string;
   time_range: string;
   checkpoints: NightPatrollingCheckpoint[];
+  saved_at?: string;
+  saved_by?: string;
 }
 
 export interface NightPatrollingChecklist {
@@ -599,7 +601,7 @@ export interface NightPatrollingChecklist {
   branch?: BranchCode;
   date: string;
   location: string;
-  status: 'Pending Approval' | 'Approved' | 'Declined';
+  status: 'In Progress' | 'Pending Approval' | 'Approved' | 'Declined';
   rounds: NightPatrollingRound[];
   unusual_observation: string;
   security_guard_name: string;

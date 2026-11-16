@@ -1140,9 +1140,13 @@ const App: React.FC = () => {
     }
   };
 
+  const isAuthorizedWarehouseApprover = () =>
+    (currentUser?.employee_id || '').trim().toUpperCase() === 'OPS-ADMIN-01';
+
   const handleSaveChecklist = async (checklist: Omit<WarehouseChecklist, 'id'>) => {
     try {
-      const { data, error } = await supabase.from('warehouse_checklists').insert([checklist]).select();
+      const payload = { ...checklist, branch: checklist.branch || activeBranch || 'UAE' };
+      const { data, error } = await supabase.from('warehouse_checklists').insert([payload]).select();
       if (error) throw error;
       if (data) {
         setChecklists(prev => [data[0], ...prev]);
@@ -1156,6 +1160,10 @@ const App: React.FC = () => {
   };
 
   const handleUpdateChecklist = async (id: string, updates: Partial<WarehouseChecklist>) => {
+    if ((updates.status === 'Approved' || updates.status === 'Declined') && !isAuthorizedWarehouseApprover()) {
+      addNotification('Only OPS-ADMIN-01 is authorized to approve or decline warehouse checklists.', 'error');
+      return;
+    }
     try {
       const { error } = await supabase.from('warehouse_checklists').update(updates).eq('id', id);
       if (error) throw error;
@@ -1168,37 +1176,68 @@ const App: React.FC = () => {
     }
   };
 
-  const handleSavePatrol = async (log: Omit<NightPatrollingChecklist, 'id'>) => {
+  const handleSavePatrol = async (log: Omit<NightPatrollingChecklist, 'id'>): Promise<NightPatrollingChecklist | null> => {
     try {
-      const { data, error } = await supabase.from('night_patrolling_checklists').insert([log]).select();
+      const payload = { ...log, branch: log.branch || activeBranch || 'UAE' };
+      const { data, error } = await supabase.from('night_patrolling_checklists').insert([payload]).select();
       if (error) throw error;
-      if (data) {
-        setPatrolLogs(prev => [data[0], ...prev]);
-        addNotification('Night patrol log saved successfully', 'success');
-        await logActivity('CREATE', 'Warehouse Checklist', data[0].id, `Logged night patrol check for officer "${log.security_guard_name || log.submitted_by}"`, log.security_guard_name || log.submitted_by, null, data[0]);
+      if (data && data[0]) {
+        const saved = data[0] as NightPatrollingChecklist;
+        setPatrolLogs(prev => [saved, ...prev.filter(p => p.id !== saved.id)]);
+        const isDraft = saved.status === 'In Progress';
+        addNotification(isDraft ? 'Patrol round saved successfully' : 'Night patrol log submitted for approval', 'success');
+        await logActivity(isDraft ? 'EDIT' : 'CREATE', 'Warehouse Checklist', saved.id, `${isDraft ? 'Saved round draft' : 'Submitted completed 6-round night patrol'} for officer "${log.security_guard_name || log.submitted_by}"`, log.security_guard_name || log.submitted_by, null, saved);
+        return saved;
       }
+      return null;
     } catch (err: any) {
       console.error('Error saving patrol log:', err);
       addNotification(err.message || 'Failed to save patrol log', 'error');
+      return null;
     }
   };
 
-  const handleUpdatePatrol = async (id: string, updates: Partial<NightPatrollingChecklist>) => {
+  const handleUpdatePatrol = async (id: string, updates: Partial<NightPatrollingChecklist>): Promise<boolean> => {
+    if ((updates.status === 'Approved' || updates.status === 'Declined') && !isAuthorizedWarehouseApprover()) {
+      addNotification('Only OPS-ADMIN-01 is authorized to approve or decline warehouse checklists.', 'error');
+      return false;
+    }
     try {
       const { error } = await supabase.from('night_patrolling_checklists').update(updates).eq('id', id);
       if (error) throw error;
       setPatrolLogs(prev => prev.map(log => log.id === id ? { ...log, ...updates } : log));
-      addNotification('Patrol log authorized successfully', 'success');
-      await logActivity('AUTHORIZE', 'Warehouse Checklist', id, `Authorized night patrol check #${id}`, id, null, updates);
+      if (updates.status === 'In Progress') {
+        addNotification('Patrol round saved successfully', 'success');
+      } else if (updates.status === 'Pending Approval') {
+        addNotification('Night patrol log submitted for approval', 'success');
+      } else {
+        addNotification('Patrol log authorized successfully', 'success');
+      }
+      await logActivity(
+        updates.status === 'Approved' || updates.status === 'Declined' ? 'AUTHORIZE' : 'EDIT',
+        'Warehouse Checklist',
+        id,
+        updates.status === 'In Progress'
+          ? `Saved night patrol round progress #${id}`
+          : updates.status === 'Pending Approval'
+            ? `Submitted 6-round night patrol #${id} for approval`
+            : `Authorized night patrol check #${id}`,
+        id,
+        null,
+        updates
+      );
+      return true;
     } catch (err: any) {
       console.error('Error updating patrol log:', err);
-      addNotification(err.message || 'Failed to authorize patrol log', 'error');
+      addNotification(err.message || 'Failed to update patrol log', 'error');
+      return false;
     }
   };
 
   const handleSaveSafety = async (check: Omit<SafetyMonitoringChecklist, 'id'>) => {
     try {
-      const { data, error } = await supabase.from('safety_monitoring_checklists').insert([check]).select();
+      const payload = { ...check, branch: check.branch || activeBranch || 'UAE' };
+      const { data, error } = await supabase.from('safety_monitoring_checklists').insert([payload]).select();
       if (error) throw error;
       if (data) {
         setSafetyChecks(prev => [data[0], ...prev]);
@@ -1212,6 +1251,10 @@ const App: React.FC = () => {
   };
 
   const handleUpdateSafety = async (id: string, updates: Partial<SafetyMonitoringChecklist>) => {
+    if ((updates.status === 'Approved' || updates.status === 'Declined') && !isAuthorizedWarehouseApprover()) {
+      addNotification('Only OPS-ADMIN-01 is authorized to approve or decline warehouse checklists.', 'error');
+      return;
+    }
     try {
       const { error } = await supabase.from('safety_monitoring_checklists').update(updates).eq('id', id);
       if (error) throw error;
@@ -1226,7 +1269,8 @@ const App: React.FC = () => {
 
   const handleSaveSurprise = async (visit: Omit<SurpriseVisitChecklist, 'id'>) => {
     try {
-      const { data, error } = await supabase.from('surprise_visits').insert([visit]).select();
+      const payload = { ...visit, branch: visit.branch || activeBranch || 'UAE' };
+      const { data, error } = await supabase.from('surprise_visits').insert([payload]).select();
       if (error) throw error;
       if (data) {
         setSurpriseVisits(prev => [data[0], ...prev]);
@@ -1240,6 +1284,10 @@ const App: React.FC = () => {
   };
 
   const handleUpdateSurprise = async (id: string, updates: Partial<SurpriseVisitChecklist>) => {
+    if ((updates.status === 'Approved' || updates.status === 'Declined') && !isAuthorizedWarehouseApprover()) {
+      addNotification('Only OPS-ADMIN-01 is authorized to approve or decline warehouse checklists.', 'error');
+      return;
+    }
     try {
       const { error } = await supabase.from('surprise_visits').update(updates).eq('id', id);
       if (error) throw error;
@@ -1254,7 +1302,8 @@ const App: React.FC = () => {
 
   const handleSaveDailyMonitoring = async (check: Omit<DailyMonitoringChecklist, 'id'>) => {
     try {
-      const { data, error } = await supabase.from('daily_monitoring_checklists').insert([check]).select();
+      const payload = { ...check, branch: check.branch || activeBranch || 'UAE' };
+      const { data, error } = await supabase.from('daily_monitoring_checklists').insert([payload]).select();
       if (error) throw error;
       if (data) {
         setDailyMonitoring(prev => [data[0], ...prev]);
@@ -1268,6 +1317,10 @@ const App: React.FC = () => {
   };
 
   const handleUpdateDailyMonitoring = async (id: string, updates: Partial<DailyMonitoringChecklist>) => {
+    if ((updates.status === 'Approved' || updates.status === 'Declined') && !isAuthorizedWarehouseApprover()) {
+      addNotification('Only OPS-ADMIN-01 is authorized to approve or decline warehouse checklists.', 'error');
+      return;
+    }
     try {
       const { error } = await supabase.from('daily_monitoring_checklists').update(updates).eq('id', id);
       if (error) throw error;

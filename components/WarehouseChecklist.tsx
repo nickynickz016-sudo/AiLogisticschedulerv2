@@ -29,7 +29,11 @@ import {
   Flame,
   Wind,
   Activity,
-  HardDrive
+  HardDrive,
+  ChevronLeft,
+  ChevronRight,
+  Loader2,
+  RotateCcw
 } from 'lucide-react';
 import { 
   WarehouseChecklist as IWarehouseChecklist, 
@@ -38,10 +42,10 @@ import {
   SurpriseVisitChecklist,
   DailyMonitoringChecklist,
   UserProfile, 
-  UserRole,
   BranchCode,
   getBranchDetails 
 } from '../types';
+import { safeLocalStorage } from '../utils';
 import SignatureCanvas from 'react-signature-canvas';
 import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas';
@@ -146,8 +150,8 @@ interface WarehouseChecklistProps {
   dailyMonitoring: DailyMonitoringChecklist[];
   onSave: (checklist: Omit<IWarehouseChecklist, 'id'>) => void;
   onUpdate: (id: string, checklist: Partial<IWarehouseChecklist>) => void;
-  onSavePatrol: (log: Omit<IPatrolLog, 'id'>) => void;
-  onUpdatePatrol: (id: string, log: Partial<IPatrolLog>) => void;
+  onSavePatrol: (log: Omit<IPatrolLog, 'id'>) => Promise<IPatrolLog | null> | void;
+  onUpdatePatrol: (id: string, log: Partial<IPatrolLog>) => Promise<boolean | void> | void;
   onSaveSafety: (check: Omit<ISafetyCheck, 'id'>) => void;
   onUpdateSafety: (id: string, check: Partial<ISafetyCheck>) => void;
   onSaveSurprise: (visit: Omit<SurpriseVisitChecklist, 'id'>) => void;
@@ -158,30 +162,48 @@ interface WarehouseChecklistProps {
   activeBranch?: BranchCode;
 }
 
-const initialPatrolRounds = [
+const PATROL_ROUND_TEMPLATES = [
   { title: '1st Round', time_range: '01:00 - 01:30' },
   { title: '2nd Round', time_range: '01:45 - 02:15' },
   { title: '3rd Round', time_range: '02:30 - 03:00' },
   { title: '4th Round', time_range: '03:15 - 03:45' },
   { title: '5th Round', time_range: '04:00 - 04:30' },
   { title: '6th Round', time_range: '04:45 - 05:15' },
-].map((r, i) => ({
-  id: `r${i+1}`,
-  title: r.title,
-  time_range: r.time_range,
-  checkpoints: [
-    { camera_no: '01', location: 'Office / WH Main Gate' },
-    { camera_no: '02', location: 'A- Warehouse & Exit Door Check' },
-    { camera_no: '03', location: 'B- Warehouse & Exit Door Check' },
-    { camera_no: '04', location: 'C- Warehouse & Exit Door Check' },
-    { camera_no: '05', location: 'D- Warehouse & Exit Door Check' },
-    { camera_no: '06', location: 'All WH Loading Area Check' },
-    { camera_no: '07', location: 'Pump Room Check' },
-    { camera_no: '08', location: 'Electric Room Check' },
-    { camera_no: '09', location: 'Out Side pantry check' },
-    { camera_no: '10', location: 'Back yard Check' },
-  ].map(cp => ({ ...cp, actual_time: '', guard_name: '', signature: '', timestamp: '' }))
-}));
+];
+
+const PATROL_CHECKPOINT_TEMPLATES = [
+  { camera_no: '01', location: 'Office / WH Main Gate' },
+  { camera_no: '02', location: 'A- Warehouse & Exit Door Check' },
+  { camera_no: '03', location: 'B- Warehouse & Exit Door Check' },
+  { camera_no: '04', location: 'C- Warehouse & Exit Door Check' },
+  { camera_no: '05', location: 'D- Warehouse & Exit Door Check' },
+  { camera_no: '06', location: 'All WH Loading Area Check' },
+  { camera_no: '07', location: 'Pump Room Check' },
+  { camera_no: '08', location: 'Electric Room Check' },
+  { camera_no: '09', location: 'Out Side pantry check' },
+  { camera_no: '10', location: 'Back yard Check' },
+];
+
+const createInitialPatrolRounds = (): IPatrolLog['rounds'] =>
+  PATROL_ROUND_TEMPLATES.map((r, i) => ({
+    id: `r${i + 1}`,
+    title: r.title,
+    time_range: r.time_range,
+    checkpoints: PATROL_CHECKPOINT_TEMPLATES.map(cp => ({
+      ...cp,
+      actual_time: '',
+      guard_name: '',
+      signature: '',
+      timestamp: ''
+    }))
+  }));
+
+const isPatrolRoundFilled = (round: IPatrolLog['rounds'][number]) =>
+  round.checkpoints.length > 0 &&
+  round.checkpoints.every(cp => Boolean(cp.actual_time && cp.actual_time.trim()));
+
+const getRoundFilledCount = (round: IPatrolLog['rounds'][number]) =>
+  round.checkpoints.filter(cp => Boolean(cp.actual_time && cp.actual_time.trim())).length;
 
 export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({ 
   checklists, 
@@ -211,23 +233,30 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
   const [selectedDaily, setSelectedDaily] = useState<DailyMonitoringChecklist | null>(null);
   const [declineComments, setDeclineComments] = useState('');
   const [showDeclineForm, setShowDeclineForm] = useState(false);
+  const [activePatrolRoundIdx, setActivePatrolRoundIdx] = useState(0);
+  const [draftPatrolId, setDraftPatrolId] = useState<string | null>(null);
+  const [isSavingRound, setIsSavingRound] = useState(false);
+  const [roundSaveStatus, setRoundSaveStatus] = useState<string | null>(null);
   
   const branchDetails = getBranchDetails(activeBranch);
+  const patrolDraftStorageKey = `writer_night_patrol_draft_${activeBranch}`;
 
   const sigPadSecurity = useRef<SignatureCanvas>(null);
   const sigPadAdmin = useRef<SignatureCanvas>(null);
   const sigPadWarehouse = useRef<SignatureCanvas>(null);
 
-  const initialPatrolForm = {
+  const createInitialPatrolForm = (): Omit<IPatrolLog, 'id' | 'created_at' | 'submitted_by'> => ({
     date: new Date().toISOString().split('T')[0],
     location: branchDetails.address,
-    status: 'Pending Approval' as const,
-    rounds: initialPatrolRounds,
+    status: 'In Progress',
+    rounds: createInitialPatrolRounds(),
     unusual_observation: '',
     security_guard_name: currentUser.name,
     security_guard_signature: '',
     field_timestamps: {},
-  };
+  });
+
+  const initialPatrolForm = createInitialPatrolForm();
 
   const initialClosingForm = {
     date: new Date().toISOString().split('T')[0],
@@ -374,10 +403,56 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
   };
 
   const [form, setForm] = useState<Omit<IWarehouseChecklist, 'id' | 'created_at' | 'submitted_by'>>(initialClosingForm);
-  const [patrolForm, setPatrolForm] = useState<Omit<IPatrolLog, 'id' | 'created_at' | 'submitted_by'>>(initialPatrolForm);
+  const [patrolForm, setPatrolForm] = useState<Omit<IPatrolLog, 'id' | 'created_at' | 'submitted_by'>>(() => createInitialPatrolForm());
   const [safetyForm, setSafetyForm] = useState<Omit<ISafetyCheck, 'id' | 'created_at' | 'submitted_by'>>(initialSafetyForm);
   const [surpriseForm, setSurpriseForm] = useState<Omit<SurpriseVisitChecklist, 'id' | 'created_at' | 'submitted_by'>>(initialSurpriseForm);
   const [dailyForm, setDailyForm] = useState<Omit<DailyMonitoringChecklist, 'id' | 'created_at' | 'submitted_by'>>(initialDailyForm);
+
+  const completedPatrolRoundsCount = patrolForm.rounds.filter(isPatrolRoundFilled).length;
+  const allSixPatrolRoundsFilled =
+    patrolForm.rounds.length === 6 && patrolForm.rounds.every(isPatrolRoundFilled);
+
+  const loadPatrolDraftIntoEditor = (log: IPatrolLog) => {
+    setDraftPatrolId(log.id);
+    setPatrolForm({
+      date: log.date,
+      location: log.location,
+      status: log.status || 'In Progress',
+      rounds: log.rounds && log.rounds.length === 6 ? log.rounds : createInitialPatrolRounds(),
+      unusual_observation: log.unusual_observation || '',
+      security_guard_name: log.security_guard_name || currentUser.name,
+      security_guard_signature: log.security_guard_signature || '',
+      field_timestamps: log.field_timestamps || {},
+      branch: log.branch || activeBranch,
+    });
+    const firstPendingIdx = (log.rounds || []).findIndex(r => !isPatrolRoundFilled(r));
+    setActivePatrolRoundIdx(firstPendingIdx >= 0 ? firstPendingIdx : 5);
+  };
+
+  useEffect(() => {
+    if (moduleType !== 'patrolling' || activeTab !== 'new' || draftPatrolId) return;
+
+    const inProgressLog = patrolLogs.find(p => p.status === 'In Progress');
+    if (inProgressLog) {
+      loadPatrolDraftIntoEditor(inProgressLog);
+      return;
+    }
+
+    try {
+      const cachedRaw = safeLocalStorage.getItem(patrolDraftStorageKey);
+      if (cachedRaw) {
+        const parsed = JSON.parse(cachedRaw);
+        if (parsed?.form?.rounds && Array.isArray(parsed.form.rounds) && parsed.form.rounds.length === 6) {
+          setPatrolForm(parsed.form);
+          if (parsed.draftId) setDraftPatrolId(parsed.draftId);
+          const firstPendingIdx = parsed.form.rounds.findIndex((r: IPatrolLog['rounds'][number]) => !isPatrolRoundFilled(r));
+          setActivePatrolRoundIdx(firstPendingIdx >= 0 ? firstPendingIdx : 5);
+        }
+      }
+    } catch {
+      // Ignore invalid draft cache
+    }
+  }, [moduleType, activeTab, patrolLogs, activeBranch]);
 
   const getTimestamp = () => {
     const now = new Date();
@@ -454,30 +529,100 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
 
   const handlePatrolFieldChange = (field: keyof Omit<IPatrolLog, 'id' | 'created_at' | 'submitted_by' | 'field_timestamps'>, value: any) => {
     const timestamp = getTimestamp();
-    setPatrolForm(prev => ({
-      ...prev,
-      [field]: value,
-      field_timestamps: { ...prev.field_timestamps, [field as string]: timestamp }
-    }));
+    setPatrolForm(prev => {
+      const updated = {
+        ...prev,
+        [field]: value,
+        field_timestamps: { ...prev.field_timestamps, [field as string]: timestamp }
+      };
+      safeLocalStorage.setItem(patrolDraftStorageKey, JSON.stringify({ draftId: draftPatrolId, form: updated }));
+      return updated;
+    });
   };
 
   const handlePatrolCheckpointChange = (roundId: string, cameraNo: string) => {
     const timestamp = getTimestamp();
     const shortTime = new Date().toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit' });
     
-    setPatrolForm(prev => ({
-      ...prev,
-      rounds: prev.rounds.map(r => r.id === roundId ? {
-        ...r,
-        checkpoints: r.checkpoints.map(cp => cp.camera_no === cameraNo ? {
-          ...cp,
-          actual_time: shortTime,
-          guard_name: currentUser.name,
-          timestamp
-        } : cp)
-      } : r),
-      field_timestamps: { ...prev.field_timestamps, [`checkpoint_${roundId}_${cameraNo}`]: timestamp }
-    }));
+    setPatrolForm(prev => {
+      const updated = {
+        ...prev,
+        rounds: prev.rounds.map(r => r.id === roundId ? {
+          ...r,
+          checkpoints: r.checkpoints.map(cp => cp.camera_no === cameraNo ? {
+            ...cp,
+            actual_time: shortTime,
+            guard_name: currentUser.name,
+            timestamp
+          } : cp)
+        } : r),
+        field_timestamps: { ...prev.field_timestamps, [`checkpoint_${roundId}_${cameraNo}`]: timestamp }
+      };
+      safeLocalStorage.setItem(patrolDraftStorageKey, JSON.stringify({ draftId: draftPatrolId, form: updated }));
+      return updated;
+    });
+  };
+
+  const handleSavePatrolRound = async (roundId: string) => {
+    if (isSavingRound) return;
+    const targetRound = patrolForm.rounds.find(r => r.id === roundId);
+    if (!targetRound) return;
+
+    const filledCount = getRoundFilledCount(targetRound);
+    if (filledCount === 0) {
+      alert(`Please verify at least one checkpoint in ${targetRound.title} before saving.`);
+      return;
+    }
+
+    setIsSavingRound(true);
+    setRoundSaveStatus(null);
+    const ts = getTimestamp();
+
+    try {
+      const updatedRounds = patrolForm.rounds.map(r =>
+        r.id === roundId ? { ...r, saved_at: ts, saved_by: currentUser.name } : r
+      );
+      const updatedForm: Omit<IPatrolLog, 'id' | 'created_at' | 'submitted_by'> = {
+        ...patrolForm,
+        status: 'In Progress',
+        rounds: updatedRounds,
+        security_guard_name: patrolForm.security_guard_name || currentUser.name,
+        branch: patrolForm.branch || activeBranch,
+      };
+      setPatrolForm(updatedForm);
+
+      let activeDraftId = draftPatrolId;
+      if (activeDraftId) {
+        await onUpdatePatrol(activeDraftId, {
+          ...updatedForm,
+          submitted_by: currentUser.name,
+        });
+      } else {
+        const saved = await onSavePatrol({
+          ...updatedForm,
+          created_at: Date.now(),
+          submitted_by: currentUser.name,
+        });
+        if (saved && typeof saved === 'object' && 'id' in saved && saved.id) {
+          activeDraftId = saved.id;
+          setDraftPatrolId(saved.id);
+        }
+      }
+
+      safeLocalStorage.setItem(
+        patrolDraftStorageKey,
+        JSON.stringify({ draftId: activeDraftId, form: updatedForm })
+      );
+
+      setRoundSaveStatus(
+        `${targetRound.title} saved (${filledCount}/${targetRound.checkpoints.length} checkpoints verified) at ${ts}`
+      );
+    } catch (error: any) {
+      console.error('Error saving patrol round:', error);
+      alert(`Failed to save ${targetRound.title}: ${error?.message || error}`);
+    } finally {
+      setIsSavingRound(false);
+    }
   };
 
   const handleDailyFieldChange = (field: keyof Omit<DailyMonitoringChecklist, 'id' | 'created_at' | 'submitted_by' | 'field_timestamps'>, value: any) => {
@@ -489,8 +634,13 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
     }));
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (moduleType === 'patrolling' && !allSixPatrolRoundsFilled) {
+      alert("All 6 patrolling rounds (through the 6th Round) must be filled before submitting for approval.");
+      return;
+    }
+
     if (sigPadSecurity.current?.isEmpty()) {
       alert("Security Guard signature is required");
       return;
@@ -507,13 +657,24 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
       });
       setForm(initialClosingForm);
     } else if (moduleType === 'patrolling') {
-      onSavePatrol({
+      const submissionPayload: Omit<IPatrolLog, 'id'> = {
         ...patrolForm,
+        status: 'Pending Approval',
         security_guard_signature: signature,
         created_at: Date.now(),
-        submitted_by: currentUser.name
-      });
-      setPatrolForm(initialPatrolForm);
+        submitted_by: currentUser.name,
+        branch: patrolForm.branch || activeBranch,
+      };
+      if (draftPatrolId) {
+        await onUpdatePatrol(draftPatrolId, submissionPayload);
+      } else {
+        await onSavePatrol(submissionPayload);
+      }
+      safeLocalStorage.removeItem(patrolDraftStorageKey);
+      setDraftPatrolId(null);
+      setActivePatrolRoundIdx(0);
+      setRoundSaveStatus(null);
+      setPatrolForm(createInitialPatrolForm());
     } else if (moduleType === 'safety') {
       onSaveSafety({
         ...safetyForm,
@@ -544,11 +705,24 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
     setActiveTab('history');
   };
 
-  const handleApprove = async () => {
-    try {
-      const adminSig = sigPadAdmin.current?.isEmpty() ? null : sigPadAdmin.current?.toDataURL('image/png');
-      const warehouseSig = sigPadWarehouse.current?.isEmpty() ? null : sigPadWarehouse.current?.toDataURL('image/png');
+  const isWarehouseApprover = (currentUser.employee_id || '').trim().toUpperCase() === 'OPS-ADMIN-01';
+  const canApprove = (_module: string) => isWarehouseApprover;
 
+  const handleApprove = async () => {
+    if (!isWarehouseApprover) {
+      alert("Only OPS-ADMIN-01 is authorized to sign and approve warehouse checklists.");
+      return;
+    }
+
+    const adminSig = sigPadAdmin.current?.isEmpty() ? null : sigPadAdmin.current?.toDataURL('image/png');
+    const warehouseSig = sigPadWarehouse.current?.isEmpty() ? null : sigPadWarehouse.current?.toDataURL('image/png');
+
+    if (!adminSig && !warehouseSig) {
+      alert("OPS-ADMIN-01 signature is required to authorize this checklist.");
+      return;
+    }
+
+    try {
       if (selectedChecklist) {
         onUpdate(selectedChecklist.id, {
           status: 'Approved',
@@ -561,7 +735,7 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
         });
         setSelectedChecklist(null);
       } else if (selectedPatrol) {
-        onUpdatePatrol(selectedPatrol.id, {
+        await onUpdatePatrol(selectedPatrol.id, {
           status: 'Approved',
           admin_incharge_name: currentUser.name,
           admin_incharge_signature: adminSig || undefined,
@@ -609,6 +783,8 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
         return;
       }
 
+      sigPadAdmin.current?.clear();
+      sigPadWarehouse.current?.clear();
       setActiveTab('history');
     } catch (error: any) {
       console.error("Error approving report:", error);
@@ -616,7 +792,12 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
     }
   };
 
-  const handleDecline = () => {
+  const handleDecline = async () => {
+    if (!isWarehouseApprover) {
+      alert("Only OPS-ADMIN-01 is authorized to decline warehouse checklists.");
+      return;
+    }
+
     if (!declineComments.trim()) {
       alert("Please provide comments for declining");
       return;
@@ -632,7 +813,7 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
         });
         setSelectedChecklist(null);
       } else if (selectedPatrol) {
-        onUpdatePatrol(selectedPatrol.id, {
+        await onUpdatePatrol(selectedPatrol.id, {
           status: 'Declined',
           declined_at: Date.now(),
           declined_by: currentUser.name,
@@ -679,7 +860,13 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
 
   const handleReset = () => {
     if (moduleType === 'closing') setForm(initialClosingForm);
-    else if (moduleType === 'patrolling') setPatrolForm(initialPatrolForm);
+    else if (moduleType === 'patrolling') {
+      safeLocalStorage.removeItem(patrolDraftStorageKey);
+      setDraftPatrolId(null);
+      setActivePatrolRoundIdx(0);
+      setRoundSaveStatus(null);
+      setPatrolForm(createInitialPatrolForm());
+    }
     else if (moduleType === 'safety') setSafetyForm(initialSafetyForm);
     else if (moduleType === 'surprise') setSurpriseForm(initialSurpriseForm);
     else if (moduleType === 'daily') setDailyForm(initialDailyForm);
@@ -699,13 +886,6 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
     
     pdf.addImage(imgData, 'PNG', 0, 0, pdfWidth, pdfHeight);
     pdf.save(`${name}.pdf`);
-  };
-
-  const isOpsAdmin = currentUser.role === UserRole.SEMI_ADMIN || currentUser.employee_id === 'OPS-ADMIN-01' || currentUser.employee_id === 'OPS-ADMIN-02' || currentUser.name.toLowerCase().includes('karthik') || currentUser.name.toLowerCase().includes('reena');
-  const isOpsIncharge = isOpsAdmin;
-  const canApprove = (module: string) => {
-    if (module === 'safety' || module === 'surprise') return isOpsIncharge;
-    return currentUser.role === UserRole.ADMIN || isOpsAdmin;
   };
 
   return (
@@ -806,14 +986,16 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
               checklists.filter(c => c.status === 'Pending Approval').length +
               patrolLogs.filter(p => p.status === 'Pending Approval').length +
               safetyChecks.filter(s => s.status === 'Pending Approval').length +
-              surpriseVisits.filter(s => s.status === 'Pending Approval').length
+              surpriseVisits.filter(s => s.status === 'Pending Approval').length +
+              dailyMonitoring.filter(d => d.status === 'Pending Approval').length
             ) > 0 && (
               <span className="absolute -top-1 -right-1 w-5 h-5 bg-rose-500 text-white text-[10px] font-black rounded-full flex items-center justify-center border-2 border-white">
                 {
                   checklists.filter(c => c.status === 'Pending Approval').length +
                   patrolLogs.filter(p => p.status === 'Pending Approval').length +
                   safetyChecks.filter(s => s.status === 'Pending Approval').length +
-                  surpriseVisits.filter(s => s.status === 'Pending Approval').length
+                  surpriseVisits.filter(s => s.status === 'Pending Approval').length +
+                  dailyMonitoring.filter(d => d.status === 'Pending Approval').length
                 }
               </span>
             )}
@@ -1009,39 +1191,177 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
         </form>
       )}
 
-      {activeTab === 'new' && moduleType === 'patrolling' && (
-        <form onSubmit={handleSubmit} className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
-           <div className="bg-white rounded-[2rem] border border-slate-200/60 shadow-xl shadow-slate-200/20 p-8">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">Patrol Date (Auto)</label>
-                <div className="relative">
-                  <Calendar className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                  <input readOnly className="w-full pl-12 pr-5 py-4 bg-slate-100 border border-slate-200 rounded-2xl text-sm font-bold text-slate-500 cursor-not-allowed" value={patrolForm.date} />
+      {activeTab === 'new' && moduleType === 'patrolling' && (() => {
+        const activeRound = patrolForm.rounds[activePatrolRoundIdx] || patrolForm.rounds[0];
+        const activeRoundFilledCount = activeRound ? getRoundFilledCount(activeRound) : 0;
+        const activeRoundComplete = activeRound ? isPatrolRoundFilled(activeRound) : false;
+
+        return (
+          <form onSubmit={handleSubmit} className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
+            <div className="bg-white rounded-[2rem] border border-slate-200/60 shadow-xl shadow-slate-200/20 p-8 space-y-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <div className="space-y-2">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">Patrol Date (Auto)</label>
+                  <div className="relative">
+                    <Calendar className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    <input readOnly className="w-full pl-12 pr-5 py-4 bg-slate-100 border border-slate-200 rounded-2xl text-sm font-bold text-slate-500 cursor-not-allowed" value={patrolForm.date} />
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">Location</label>
+                  <div className="relative">
+                    <MapPin className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    <input readOnly className="w-full pl-12 pr-5 py-4 bg-slate-100 border border-slate-200 rounded-2xl text-sm font-bold text-slate-500 cursor-not-allowed" value={patrolForm.location} />
+                  </div>
                 </div>
               </div>
-              <div className="space-y-2">
-                <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">Location</label>
-                <div className="relative">
-                  <MapPin className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                  <input readOnly className="w-full pl-12 pr-5 py-4 bg-slate-100 border border-slate-200 rounded-2xl text-sm font-bold text-slate-500 cursor-not-allowed" value={patrolForm.location} />
+
+              {/* 6-Round Progress & Separated Step Navigation */}
+              <div className="pt-4 border-t border-slate-100 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h4 className="text-xs font-black text-slate-800 uppercase tracking-widest">
+                      6-Round Patrolling Schedule — Save Each Round Separately
+                    </h4>
+                    <p className="text-[11px] font-medium text-slate-500 mt-0.5">
+                      Complete and save each round individually. Final approval submission unlocks only after the 6th Round is filled.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {draftPatrolId && (
+                      <span className="px-3 py-1.5 bg-blue-50 text-blue-700 border border-blue-200 rounded-xl text-[10px] font-black uppercase tracking-wider">
+                        Draft Saved
+                      </span>
+                    )}
+                    <span className={`px-3.5 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border ${
+                      allSixPatrolRoundsFilled
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-amber-50 text-amber-700 border-amber-200'
+                    }`}>
+                      {completedPatrolRoundsCount} / 6 Rounds Filled
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+                  {patrolForm.rounds.map((r, idx) => {
+                    const filledCount = getRoundFilledCount(r);
+                    const complete = isPatrolRoundFilled(r);
+                    const isActive = idx === activePatrolRoundIdx;
+                    return (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => setActivePatrolRoundIdx(idx)}
+                        className={`p-3.5 rounded-2xl border text-left transition-all ${
+                          isActive
+                            ? 'bg-slate-900 text-white border-slate-900 shadow-lg ring-2 ring-blue-500/40'
+                            : complete
+                              ? 'bg-emerald-50/70 border-emerald-200 text-slate-800 hover:bg-emerald-50'
+                              : r.saved_at
+                                ? 'bg-blue-50/70 border-blue-200 text-slate-800 hover:bg-blue-50'
+                                : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1 mb-1">
+                          <span className={`text-xs font-black tracking-tight ${isActive ? 'text-white' : 'text-slate-900'}`}>
+                            {r.title}
+                          </span>
+                          {complete ? (
+                            <CheckCircle2 className={`w-4 h-4 shrink-0 ${isActive ? 'text-emerald-400' : 'text-emerald-600'}`} />
+                          ) : r.saved_at ? (
+                            <Save className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-blue-300' : 'text-blue-600'}`} />
+                          ) : (
+                            <Clock8 className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-slate-400' : 'text-slate-400'}`} />
+                          )}
+                        </div>
+                        <p className={`text-[9px] font-bold uppercase tracking-wider ${isActive ? 'text-blue-200' : 'text-slate-400'}`}>
+                          {r.time_range}
+                        </p>
+                        <div className="flex items-center justify-between mt-2 pt-2 border-t border-current/10">
+                          <span className={`text-[10px] font-black ${
+                            isActive
+                              ? 'text-slate-200'
+                              : complete
+                                ? 'text-emerald-700'
+                                : 'text-slate-500'
+                          }`}>
+                            {filledCount}/{r.checkpoints.length}
+                          </span>
+                          <span className={`text-[8px] font-black uppercase tracking-wider ${
+                            isActive
+                              ? 'text-blue-300'
+                              : complete
+                                ? 'text-emerald-600'
+                                : r.saved_at
+                                  ? 'text-blue-600'
+                                  : 'text-slate-400'
+                          }`}>
+                            {complete ? (r.saved_at ? 'Saved ✓' : 'Filled') : r.saved_at ? 'Saved' : 'Pending'}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </div>
-          </div>
 
-          <div className="space-y-12">
-            {patrolForm.rounds.map((round) => (
-              <div key={round.id} className="bg-white rounded-[2rem] border border-slate-200/60 shadow-xl shadow-slate-200/20 overflow-hidden">
-                <div className="px-8 py-5 bg-slate-900 flex items-center justify-between">
+            {/* Active Separated Round Card */}
+            {activeRound && (
+              <div className="bg-white rounded-[2rem] border border-slate-200/60 shadow-xl shadow-slate-200/20 overflow-hidden">
+                <div className="px-8 py-5 bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="flex items-center gap-4">
-                    <div className="p-2 bg-blue-500 rounded-xl"><Clock8 className="w-5 h-5 text-white" /></div>
+                    <div className="p-2.5 bg-blue-500 rounded-xl">
+                      <Clock8 className="w-5 h-5 text-white" />
+                    </div>
                     <div>
-                      <h3 className="text-white text-lg font-black tracking-tight">{round.title}</h3>
-                      <p className="text-blue-200 text-[10px] font-bold uppercase tracking-widest">Window: {round.time_range}</p>
+                      <div className="flex items-center gap-2.5">
+                        <h3 className="text-white text-lg font-black tracking-tight">{activeRound.title}</h3>
+                        <span className={`px-2.5 py-0.5 rounded-lg text-[9px] font-black uppercase tracking-wider ${
+                          activeRoundComplete
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                            : 'bg-white/10 text-slate-200'
+                        }`}>
+                          {activeRoundFilledCount}/{activeRound.checkpoints.length} Verified
+                        </span>
+                      </div>
+                      <p className="text-blue-200 text-[10px] font-bold uppercase tracking-widest">
+                        Window: {activeRound.time_range}
+                        {activeRound.saved_at ? ` • Last Saved: ${activeRound.saved_at}` : ' • Not yet saved'}
+                      </p>
                     </div>
                   </div>
+
+                  <button
+                    type="button"
+                    disabled={isSavingRound}
+                    onClick={() => handleSavePatrolRound(activeRound.id)}
+                    className="inline-flex items-center justify-center gap-2 px-6 py-3 bg-emerald-500 hover:bg-emerald-600 text-white rounded-2xl text-xs font-black uppercase tracking-widest shadow-lg shadow-emerald-950/30 transition-all disabled:opacity-60 disabled:cursor-not-allowed"
+                  >
+                    {isSavingRound ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                    {isSavingRound ? 'Saving Round...' : `Save ${activeRound.title}`}
+                  </button>
                 </div>
+
+                {roundSaveStatus && (
+                  <div className="px-8 py-3 bg-emerald-50 border-b border-emerald-100 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 text-emerald-700 text-xs font-bold">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>{roundSaveStatus}</span>
+                    </div>
+                    {activePatrolRoundIdx < 5 && (
+                      <button
+                        type="button"
+                        onClick={() => setActivePatrolRoundIdx(prev => Math.min(5, prev + 1))}
+                        className="text-[10px] font-black uppercase tracking-wider text-emerald-800 hover:underline shrink-0"
+                      >
+                        Go to {patrolForm.rounds[activePatrolRoundIdx + 1]?.title} →
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="p-8">
                   <div className="overflow-x-auto">
                     <table className="w-full">
@@ -1055,7 +1375,7 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-50">
-                        {round.checkpoints.map((cp, idx) => (
+                        {activeRound.checkpoints.map((cp, idx) => (
                           <tr key={idx} className="hover:bg-slate-50 transition-all">
                             <td className="px-4 py-4">
                               <div className="flex items-center gap-2">
@@ -1083,7 +1403,7 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                               ) : (
                                 <button
                                   type="button"
-                                  onClick={() => handlePatrolCheckpointChange(round.id, cp.camera_no)}
+                                  onClick={() => handlePatrolCheckpointChange(activeRound.id, cp.camera_no)}
                                   className="px-4 py-1.5 bg-blue-50 text-blue-600 border border-blue-100 rounded-xl text-[9px] font-black uppercase tracking-widest hover:bg-blue-600 hover:text-white transition-all"
                                 >
                                   Sign Check
@@ -1095,45 +1415,117 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                       </tbody>
                     </table>
                   </div>
-                </div>
-              </div>
-            ))}
-          </div>
 
-          <div className="bg-white rounded-[2rem] border border-slate-200/60 shadow-xl shadow-slate-200/20 p-8">
-            {renderSection("Final Observations & Submission", <PenTool className="w-5 h-5" />)}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-              <div className="space-y-4">
-                <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Unusual Observation during night round</label>
-                <div className="flex flex-col gap-1">
-                  <textarea 
-                    rows={4} 
-                    placeholder="Record any unusual activity or camera maintenance issues..." 
-                    className="w-full px-5 py-4 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-bold" 
-                    value={patrolForm.unusual_observation} 
-                    onChange={(e) => handlePatrolFieldChange('unusual_observation', e.target.value)} 
-                  />
-                  {patrolForm.field_timestamps?.unusual_observation && <span className="text-[7px] text-slate-400 ml-1 italic">Stamped: {patrolForm.field_timestamps.unusual_observation}</span>}
+                  {/* Round Footer Actions */}
+                  <div className="mt-6 pt-6 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
+                    <button
+                      type="button"
+                      disabled={activePatrolRoundIdx === 0}
+                      onClick={() => setActivePatrolRoundIdx(prev => Math.max(0, prev - 1))}
+                      className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl border border-slate-200 text-xs font-black uppercase tracking-wider text-slate-600 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+                    >
+                      <ChevronLeft className="w-4 h-4" /> Previous Round
+                    </button>
+
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        disabled={isSavingRound}
+                        onClick={() => handleSavePatrolRound(activeRound.id)}
+                        className="inline-flex items-center gap-2 px-6 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl text-xs font-black uppercase tracking-widest shadow-md transition-all disabled:opacity-60 disabled:cursor-not-allowed"
+                      >
+                        {isSavingRound ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                        {isSavingRound ? 'Saving...' : `Save ${activeRound.title}`}
+                      </button>
+
+                      {activePatrolRoundIdx < 5 && (
+                        <button
+                          type="button"
+                          onClick={() => setActivePatrolRoundIdx(prev => Math.min(5, prev + 1))}
+                          className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl bg-slate-900 text-white text-xs font-black uppercase tracking-wider hover:bg-slate-800 transition-all"
+                        >
+                          Next Round <ChevronRight className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
               </div>
-              <div className="space-y-4">
-                <div className="p-4 border-2 border-dashed border-slate-200 rounded-2xl bg-slate-50 relative">
-                  <span className="text-[10px] font-bold text-slate-400 uppercase absolute top-2 left-4">Security Guard Final Signature</span>
-                  <div className="bg-white rounded-xl mt-6 overflow-hidden border border-slate-100">
-                    <SignatureCanvas penColor='black' canvasProps={{className: 'w-full h-32'}} ref={sigPadSecurity} />
+            )}
+
+            <div className="bg-white rounded-[2rem] border border-slate-200/60 shadow-xl shadow-slate-200/20 p-8">
+              {renderSection("Final Observations & Submission", <PenTool className="w-5 h-5" />)}
+
+              {!allSixPatrolRoundsFilled ? (
+                <div className="mb-6 p-4 rounded-2xl bg-amber-50 border border-amber-200 flex items-start gap-3">
+                  <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-xs font-black text-amber-800 uppercase tracking-wider">
+                      Submit For Approval Locked Until 6th Round Is Filled
+                    </p>
+                    <p className="text-xs text-amber-700 font-medium mt-1">
+                      Completed {completedPatrolRoundsCount} of 6 rounds. Remaining incomplete:{' '}
+                      {patrolForm.rounds
+                        .filter(r => !isPatrolRoundFilled(r))
+                        .map(r => r.title)
+                        .join(', ')}
+                      . Save each round as you patrol, then submit once the 6th Round is filled.
+                    </p>
                   </div>
-                  <button type="button" onClick={() => sigPadSecurity.current?.clear()} className="absolute top-2 right-2 p-1.5 text-slate-400 hover:text-rose-500 transition-all"><Eraser className="w-4 h-4" /></button>
+                </div>
+              ) : (
+                <div className="mb-6 p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center gap-3">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                  <p className="text-xs font-black text-emerald-800 uppercase tracking-wider">
+                    All 6 Patrolling Rounds Completed — Ready for Final Signature & Approval Submission (OPS-ADMIN-01)
+                  </p>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                <div className="space-y-4">
+                  <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Unusual Observation during night round</label>
+                  <div className="flex flex-col gap-1">
+                    <textarea 
+                      rows={4} 
+                      placeholder="Record any unusual activity or camera maintenance issues..." 
+                      className="w-full px-5 py-4 bg-slate-50 border border-slate-200 rounded-2xl text-sm font-bold" 
+                      value={patrolForm.unusual_observation} 
+                      onChange={(e) => handlePatrolFieldChange('unusual_observation', e.target.value)} 
+                    />
+                    {patrolForm.field_timestamps?.unusual_observation && <span className="text-[7px] text-slate-400 ml-1 italic">Stamped: {patrolForm.field_timestamps.unusual_observation}</span>}
+                  </div>
+                </div>
+                <div className="space-y-4">
+                  <div className="p-4 border-2 border-dashed border-slate-200 rounded-2xl bg-slate-50 relative">
+                    <span className="text-[10px] font-bold text-slate-400 uppercase absolute top-2 left-4">Security Guard Final Signature</span>
+                    <div className="bg-white rounded-xl mt-6 overflow-hidden border border-slate-100">
+                      <SignatureCanvas penColor='black' canvasProps={{className: 'w-full h-32'}} ref={sigPadSecurity} />
+                    </div>
+                    <button type="button" onClick={() => sigPadSecurity.current?.clear()} className="absolute top-2 right-2 p-1.5 text-slate-400 hover:text-rose-500 transition-all"><Eraser className="w-4 h-4" /></button>
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
 
-          <div className="flex justify-between items-center pb-12">
-            <button type="button" onClick={handleReset} className="px-8 py-5 border-2 border-slate-200 text-slate-400 rounded-[2rem] font-black text-xs uppercase tracking-widest hover:bg-slate-50 transition-all">Reset Form</button>
-            <button type="submit" className="px-12 py-5 bg-blue-600 text-white rounded-[2rem] font-black text-xs uppercase tracking-widest hover:bg-blue-700 shadow-xl active:scale-95 transition-all">Submit For Approval</button>
-          </div>
-        </form>
-      )}
+            <div className="flex flex-col sm:flex-row justify-between items-center gap-4 pb-12">
+              <button type="button" onClick={handleReset} className="px-8 py-5 border-2 border-slate-200 text-slate-400 rounded-[2rem] font-black text-xs uppercase tracking-widest hover:bg-slate-50 transition-all">Reset Form</button>
+              <button
+                type="submit"
+                disabled={!allSixPatrolRoundsFilled || isSavingRound}
+                title={!allSixPatrolRoundsFilled ? 'Complete all 6 rounds (through 6th Round) to enable submission' : 'Submit completed 6-round log for approval'}
+                className={`px-12 py-5 rounded-[2rem] font-black text-xs uppercase tracking-widest transition-all ${
+                  allSixPatrolRoundsFilled && !isSavingRound
+                    ? 'bg-blue-600 text-white hover:bg-blue-700 shadow-xl active:scale-95 cursor-pointer'
+                    : 'bg-slate-200 text-slate-400 cursor-not-allowed shadow-none'
+                }`}
+              >
+                {allSixPatrolRoundsFilled ? 'Submit For Approval' : `Submit Locked (${completedPatrolRoundsCount}/6 Rounds)`}
+              </button>
+            </div>
+          </form>
+        );
+      })()}
 
       {activeTab === 'new' && moduleType === 'safety' && (
         <form onSubmit={handleSubmit} className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
@@ -1714,7 +2106,8 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
             checklists.filter(c => c.status === 'Pending Approval').length +
             patrolLogs.filter(p => p.status === 'Pending Approval').length +
             safetyChecks.filter(s => s.status === 'Pending Approval').length +
-            surpriseVisits.filter(s => s.status === 'Pending Approval').length
+            surpriseVisits.filter(s => s.status === 'Pending Approval').length +
+            dailyMonitoring.filter(d => d.status === 'Pending Approval').length
           ) === 0 ? (
             <div className="bg-white py-20 rounded-[2rem] border border-slate-200 text-center">
               <CheckCircle2 className="w-16 h-16 text-slate-200 mx-auto mb-4" />
@@ -1724,9 +2117,10 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {[
                 ...checklists.filter(c => c.status === 'Pending Approval').map(c => ({ item: c, type: 'closing' })),
-                ...patrolLogs.filter(c => c.status === 'Pending Approval').map(c => ({ item: c, type: 'patrolling' })),
-                ...safetyChecks.filter(c => c.status === 'Pending Approval').map(c => ({ item: c, type: 'safety' })),
-                ...surpriseVisits.filter(c => c.status === 'Pending Approval').map(c => ({ item: c, type: 'surprise' }))
+                ...patrolLogs.filter(p => p.status === 'Pending Approval').map(c => ({ item: c, type: 'patrolling' })),
+                ...safetyChecks.filter(s => s.status === 'Pending Approval').map(c => ({ item: c, type: 'safety' })),
+                ...surpriseVisits.filter(s => s.status === 'Pending Approval').map(c => ({ item: c, type: 'surprise' })),
+                ...dailyMonitoring.filter(d => d.status === 'Pending Approval').map(c => ({ item: c, type: 'daily' }))
               ].sort((a, b) => b.item.created_at - a.item.created_at).map(({ item: cl, type }) => (
                 <div key={cl.id} className="bg-white p-6 rounded-[2rem] border border-slate-200 shadow-sm hover:shadow-md transition-all">
                   <div className="flex justify-between items-start mb-4">
@@ -1736,11 +2130,13 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                           type === 'closing' ? 'bg-blue-100 text-blue-600' :
                           type === 'patrolling' ? 'bg-purple-100 text-purple-600' :
                           type === 'safety' ? 'bg-orange-100 text-orange-600' :
+                          type === 'daily' ? 'bg-emerald-100 text-emerald-600' :
                           'bg-indigo-100 text-indigo-600'
                         }`}>
                           {type === 'closing' ? 'Closing 9.3' : 
                            type === 'patrolling' ? 'Night Patrol' : 
                            type === 'safety' ? 'Safety' : 
+                           type === 'daily' ? 'Daily 10.1' :
                            'Surprise Visit'}
                         </span>
                       </div>
@@ -1749,6 +2145,7 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                         {type === 'closing' ? (cl as IWarehouseChecklist).time : 
                          type === 'patrolling' ? (cl as IPatrolLog).location : 
                          type === 'safety' ? (cl as ISafetyCheck).time :
+                         type === 'daily' ? (cl as DailyMonitoringChecklist).time :
                          (cl as SurpriseVisitChecklist).in_time} • {cl.submitted_by}
                       </p>
                     </div>
@@ -1756,10 +2153,12 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                   </div>
                   <button 
                     onClick={() => { 
+                      if (!canApprove(type)) return;
                       setModuleType(type as any); // Switch module context to view the right modal
                       if (type === 'closing') setSelectedChecklist(cl as IWarehouseChecklist); 
                       else if (type === 'patrolling') setSelectedPatrol(cl as IPatrolLog);
                       else if (type === 'safety') setSelectedSafety(cl as ISafetyCheck);
+                      else if (type === 'daily') setSelectedDaily(cl as DailyMonitoringChecklist);
                       else setSelectedSurprise(cl as SurpriseVisitChecklist);
                     }}
                     className={`w-full py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all ${
@@ -1769,7 +2168,7 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                     }`}
                     disabled={!canApprove(type)}
                   >
-                    {canApprove(type) ? 'View & Sign' : 'Restricted to Ops Incharge (Karthik / Reena)'}
+                    {canApprove(type) ? 'View & Sign (OPS-ADMIN-01)' : 'Restricted to OPS-ADMIN-01'}
                   </button>
                 </div>
               ))}
@@ -1812,6 +2211,7 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                       <span className={`px-3 py-1 rounded-full text-[9px] font-black uppercase w-fit ${
                         cl.status === 'Approved' ? 'bg-emerald-50 text-emerald-600' : 
                         cl.status === 'Declined' ? 'bg-rose-50 text-rose-600' :
+                        cl.status === 'In Progress' ? 'bg-blue-50 text-blue-600' :
                         'bg-amber-50 text-amber-600'
                       }`}>
                         {cl.status}
@@ -1824,6 +2224,18 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                     </div>
                   </td>
                   <td className="px-6 py-5 text-right space-x-2">
+                    {moduleType === 'patrolling' && cl.status === 'In Progress' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          loadPatrolDraftIntoEditor(cl as IPatrolLog);
+                          setActiveTab('new');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 text-white rounded-xl text-[9px] font-black uppercase tracking-wider hover:bg-blue-700 transition-all"
+                      >
+                        <RotateCcw className="w-3 h-3" /> Resume Rounds
+                      </button>
+                    )}
                     <button 
                       onClick={() => {
                         if (moduleType === 'closing') setSelectedChecklist(cl as IWarehouseChecklist);
@@ -2014,27 +2426,27 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                </div>
 
                {/* APPROVAL ACTIONS */}
-               {selectedChecklist.status === 'Pending Approval' && isOpsAdmin && (
+               {selectedChecklist.status === 'Pending Approval' && isWarehouseApprover && (
                  <div className="mt-12 p-8 bg-slate-900 rounded-[2.5rem] border border-slate-700 shadow-2xl">
                    <div className="flex items-center gap-4 mb-8">
                      <div className="p-3 bg-blue-500 rounded-2xl"><ShieldCheck className="w-6 h-6 text-white" /></div>
                      <div>
-                       <h3 className="text-white text-xl font-black">Digital Affirmation</h3>
-                       <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest">Sign specifically as Administrator and Warehouse Incharge</p>
+                       <h3 className="text-white text-xl font-black">Digital Affirmation (OPS-ADMIN-01)</h3>
+                       <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest">Authorized approval signature restricted to OPS-ADMIN-01</p>
                      </div>
                    </div>
 
                    <div className="grid grid-cols-2 gap-8 mb-8">
                       <div className="space-y-4">
                          <div className="flex justify-between items-center">
-                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Admin Incharge Sig ({currentUser.name.toLowerCase().includes('reena') ? 'Reena' : 'Karthik'})</span>
+                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Admin Incharge Sig (OPS-ADMIN-01)</span>
                            <button onClick={() => sigPadAdmin.current?.clear()} className="text-[9px] font-black text-rose-500 uppercase">Clear</button>
                          </div>
                          <div className="bg-white rounded-2xl overflow-hidden h-32"><SignatureCanvas penColor='black' canvasProps={{className: 'w-full h-full'}} ref={sigPadAdmin} /></div>
                       </div>
                       <div className="space-y-4">
                          <div className="flex justify-between items-center">
-                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Warehouse Incharge Sig ({currentUser.name.toLowerCase().includes('reena') ? 'Reena' : 'Karthik'})</span>
+                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Warehouse Incharge Sig (OPS-ADMIN-01)</span>
                            <button onClick={() => sigPadWarehouse.current?.clear()} className="text-[9px] font-black text-rose-500 uppercase">Clear</button>
                          </div>
                          <div className="bg-white rounded-2xl overflow-hidden h-32"><SignatureCanvas penColor='black' canvasProps={{className: 'w-full h-full'}} ref={sigPadWarehouse} /></div>
@@ -2065,6 +2477,13 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                        </div>
                      )}
                    </div>
+                 </div>
+               )}
+               {selectedChecklist.status === 'Pending Approval' && !isWarehouseApprover && (
+                 <div className="mt-8 p-5 bg-amber-50 border border-amber-200 rounded-2xl text-center">
+                   <p className="text-xs font-black text-amber-800 uppercase tracking-widest">
+                     Approval & Signature Restricted to OPS-ADMIN-01
+                   </p>
                  </div>
                )}
             </div>
@@ -2205,27 +2624,27 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                </div>
 
                {/* APPROVAL ACTIONS - SAFETY */}
-               {selectedSafety.status === 'Pending Approval' && canApprove('safety') && (
+               {selectedSafety.status === 'Pending Approval' && isWarehouseApprover && (
                  <div className="mt-12 p-8 bg-slate-900 rounded-[2.5rem] border border-slate-700 shadow-2xl">
                    <div className="flex items-center gap-4 mb-8">
                      <div className="p-3 bg-blue-500 rounded-2xl"><ShieldCheck className="w-6 h-6 text-white" /></div>
                      <div>
-                       <h3 className="text-white text-xl font-black">Safety Affirmation</h3>
-                       <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest">Verify fire & security systems health and sign</p>
+                       <h3 className="text-white text-xl font-black">Safety Affirmation (OPS-ADMIN-01)</h3>
+                       <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest">Verify fire & security systems health and sign (OPS-ADMIN-01 only)</p>
                      </div>
                    </div>
 
                    <div className="grid grid-cols-2 gap-8 mb-8">
                       <div className="space-y-4">
                          <div className="flex justify-between items-center">
-                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Admin Incharge Sig ({currentUser.name.toLowerCase().includes('reena') ? 'Reena' : 'Karthik'})</span>
+                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Admin Incharge Sig (OPS-ADMIN-01)</span>
                            <button onClick={() => sigPadAdmin.current?.clear()} className="text-[9px] font-black text-rose-500 uppercase">Clear</button>
                          </div>
                          <div className="bg-white rounded-2xl overflow-hidden h-32"><SignatureCanvas penColor='black' canvasProps={{className: 'w-full h-full'}} ref={sigPadAdmin} /></div>
                       </div>
                       <div className="space-y-4">
                          <div className="flex justify-between items-center">
-                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Warehouse Incharge Sig ({currentUser.name.toLowerCase().includes('reena') ? 'Reena' : 'Karthik'})</span>
+                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Warehouse Incharge Sig (OPS-ADMIN-01)</span>
                            <button onClick={() => sigPadWarehouse.current?.clear()} className="text-[9px] font-black text-rose-500 uppercase">Clear</button>
                          </div>
                          <div className="bg-white rounded-2xl overflow-hidden h-32"><SignatureCanvas penColor='black' canvasProps={{className: 'w-full h-full'}} ref={sigPadWarehouse} /></div>
@@ -2256,6 +2675,13 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                        </div>
                      )}
                    </div>
+                 </div>
+               )}
+               {selectedSafety.status === 'Pending Approval' && !isWarehouseApprover && (
+                 <div className="mt-8 p-5 bg-amber-50 border border-amber-200 rounded-2xl text-center">
+                   <p className="text-xs font-black text-amber-800 uppercase tracking-widest">
+                     Approval & Signature Restricted to OPS-ADMIN-01
+                   </p>
                  </div>
                )}
             </div>
@@ -2411,27 +2837,27 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                </div>
 
                {/* APPROVAL ACTIONS - SURPRISE */}
-               {selectedSurprise.status === 'Pending Approval' && canApprove('surprise') && (
+               {selectedSurprise.status === 'Pending Approval' && isWarehouseApprover && (
                  <div className="mt-12 p-8 bg-slate-900 rounded-[2.5rem] border border-slate-700 shadow-2xl">
                    <div className="flex items-center gap-4 mb-8">
                      <div className="p-3 bg-blue-500 rounded-2xl"><ShieldCheck className="w-6 h-6 text-white" /></div>
                      <div>
-                       <h3 className="text-white text-xl font-black">Audit Authorization</h3>
-                       <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest">Verify surprise visit findings and authorize report</p>
+                       <h3 className="text-white text-xl font-black">Audit Authorization (OPS-ADMIN-01)</h3>
+                       <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest">Verify surprise visit findings and authorize report (OPS-ADMIN-01 only)</p>
                      </div>
                    </div>
 
                    <div className="grid grid-cols-2 gap-8 mb-8">
                       <div className="space-y-4">
                          <div className="flex justify-between items-center">
-                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Admin Incharge Sig</span>
+                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Admin Incharge Sig (OPS-ADMIN-01)</span>
                            <button onClick={() => sigPadAdmin.current?.clear()} className="text-[9px] font-black text-rose-500 uppercase">Clear</button>
                          </div>
                          <div className="bg-white rounded-2xl overflow-hidden h-32"><SignatureCanvas penColor='black' canvasProps={{className: 'w-full h-full'}} ref={sigPadAdmin} /></div>
                       </div>
                       <div className="space-y-4">
                          <div className="flex justify-between items-center">
-                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Warehouse Incharge Sig</span>
+                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Warehouse Incharge Sig (OPS-ADMIN-01)</span>
                            <button onClick={() => sigPadWarehouse.current?.clear()} className="text-[9px] font-black text-rose-500 uppercase">Clear</button>
                          </div>
                          <div className="bg-white rounded-2xl overflow-hidden h-32"><SignatureCanvas penColor='black' canvasProps={{className: 'w-full h-full'}} ref={sigPadWarehouse} /></div>
@@ -2462,6 +2888,13 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                        </div>
                      )}
                    </div>
+                 </div>
+               )}
+               {selectedSurprise.status === 'Pending Approval' && !isWarehouseApprover && (
+                 <div className="mt-8 p-5 bg-amber-50 border border-amber-200 rounded-2xl text-center">
+                   <p className="text-xs font-black text-amber-800 uppercase tracking-widest">
+                     Approval & Signature Restricted to OPS-ADMIN-01
+                   </p>
                  </div>
                )}
             </div>
@@ -2568,27 +3001,27 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                </div>
 
                {/* APPROVAL ACTIONS - PATROL */}
-               {selectedPatrol.status === 'Pending Approval' && isOpsAdmin && (
+               {selectedPatrol.status === 'Pending Approval' && isWarehouseApprover && (
                  <div className="mt-12 p-8 bg-slate-900 rounded-[2.5rem] border border-slate-700 shadow-2xl">
                    <div className="flex items-center gap-4 mb-8">
                      <div className="p-3 bg-blue-500 rounded-2xl"><ShieldCheck className="w-6 h-6 text-white" /></div>
                      <div>
-                       <h3 className="text-white text-xl font-black">Authorized Sign-Off</h3>
-                       <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest">Verify 6-round patrolling integrity and sign</p>
+                       <h3 className="text-white text-xl font-black">Authorized Sign-Off (OPS-ADMIN-01)</h3>
+                       <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest">Verify 6-round patrolling integrity and sign (OPS-ADMIN-01 only)</p>
                      </div>
                    </div>
 
                    <div className="grid grid-cols-2 gap-8 mb-8">
                       <div className="space-y-4">
                          <div className="flex justify-between items-center">
-                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Admin Incharge Sig ({currentUser.name.toLowerCase().includes('reena') ? 'Reena' : 'Karthik'})</span>
+                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Admin Incharge Sig (OPS-ADMIN-01)</span>
                            <button onClick={() => sigPadAdmin.current?.clear()} className="text-[9px] font-black text-rose-500 uppercase">Clear</button>
                          </div>
                          <div className="bg-white rounded-2xl overflow-hidden h-32"><SignatureCanvas penColor='black' canvasProps={{className: 'w-full h-full'}} ref={sigPadAdmin} /></div>
                       </div>
                       <div className="space-y-4">
                          <div className="flex justify-between items-center">
-                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Warehouse Incharge Sig ({currentUser.name.toLowerCase().includes('reena') ? 'Reena' : 'Karthik'})</span>
+                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Warehouse Incharge Sig (OPS-ADMIN-01)</span>
                            <button onClick={() => sigPadWarehouse.current?.clear()} className="text-[9px] font-black text-rose-500 uppercase">Clear</button>
                          </div>
                          <div className="bg-white rounded-2xl overflow-hidden h-32"><SignatureCanvas penColor='black' canvasProps={{className: 'w-full h-full'}} ref={sigPadWarehouse} /></div>
@@ -2619,6 +3052,13 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                        </div>
                      )}
                    </div>
+                 </div>
+               )}
+               {selectedPatrol.status === 'Pending Approval' && !isWarehouseApprover && (
+                 <div className="mt-8 p-5 bg-amber-50 border border-amber-200 rounded-2xl text-center">
+                   <p className="text-xs font-black text-amber-800 uppercase tracking-widest">
+                     Approval & Signature Restricted to OPS-ADMIN-01
+                   </p>
                  </div>
                )}
             </div>
@@ -2735,27 +3175,27 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                </div>
 
                {/* APPROVAL ACTIONS */}
-               {selectedDaily.status === 'Pending Approval' && canApprove('daily') && (
+               {selectedDaily.status === 'Pending Approval' && isWarehouseApprover && (
                  <div className="mt-12 p-8 bg-slate-900 rounded-[2.5rem] border border-slate-700 shadow-2xl">
                    <div className="flex items-center gap-4 mb-8">
                      <div className="p-3 bg-blue-500 rounded-2xl"><ShieldCheck className="w-6 h-6 text-white" /></div>
                      <div>
-                       <h3 className="text-white text-xl font-black">Digital Affirmation</h3>
-                       <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest">Authorize Daily Monitoring Report 10.1</p>
+                       <h3 className="text-white text-xl font-black">Digital Affirmation (OPS-ADMIN-01)</h3>
+                       <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest">Authorize Daily Monitoring Report 10.1 (OPS-ADMIN-01 only)</p>
                      </div>
                    </div>
 
                    <div className="grid grid-cols-2 gap-8 mb-8">
                       <div className="space-y-4">
                          <div className="flex justify-between items-center">
-                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Admin Incharge Sig</span>
+                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Admin Incharge Sig (OPS-ADMIN-01)</span>
                            <button onClick={() => sigPadAdmin.current?.clear()} className="text-[9px] font-black text-rose-500 uppercase">Clear</button>
                          </div>
                          <div className="bg-white rounded-2xl overflow-hidden h-32"><SignatureCanvas penColor='black' canvasProps={{className: 'w-full h-full'}} ref={sigPadAdmin} /></div>
                       </div>
                       <div className="space-y-4">
                          <div className="flex justify-between items-center">
-                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Warehouse Incharge Sig</span>
+                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Warehouse Incharge Sig (OPS-ADMIN-01)</span>
                            <button onClick={() => sigPadWarehouse.current?.clear()} className="text-[9px] font-black text-rose-500 uppercase">Clear</button>
                          </div>
                          <div className="bg-white rounded-2xl overflow-hidden h-32"><SignatureCanvas penColor='black' canvasProps={{className: 'w-full h-full'}} ref={sigPadWarehouse} /></div>
@@ -2786,6 +3226,13 @@ export const WarehouseChecklist: React.FC<WarehouseChecklistProps> = ({
                        </div>
                      )}
                    </div>
+                 </div>
+               )}
+               {selectedDaily.status === 'Pending Approval' && !isWarehouseApprover && (
+                 <div className="mt-8 p-5 bg-amber-50 border border-amber-200 rounded-2xl text-center">
+                   <p className="text-xs font-black text-amber-800 uppercase tracking-widest">
+                     Approval & Signature Restricted to OPS-ADMIN-01
+                   </p>
                  </div>
                )}
             </div>

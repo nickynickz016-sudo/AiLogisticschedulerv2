@@ -64,12 +64,10 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
   const [expandedSection, setExpandedSection] = useState<'leader' | 'crew' | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
 
-  const isOpsAdmin = currentUser.role === UserRole.SEMI_ADMIN || currentUser.employee_id === 'OPS-ADMIN-01' || currentUser.employee_id === 'OPS-ADMIN-02' || currentUser.name.toLowerCase().includes('karthik') || currentUser.name.toLowerCase().includes('reena');
-  const isOpsIncharge = isOpsAdmin;
+  const isWarehouseChecklistApprover = (currentUser.employee_id || '').trim().toUpperCase() === 'OPS-ADMIN-01';
 
-  const canApproveWarehouse = (type: string) => {
-     if (type === 'safety' || type === 'surprise') return isOpsIncharge;
-     return isAdmin || isOpsAdmin;
+  const canApproveWarehouse = (_type: string) => {
+    return isWarehouseChecklistApprover;
   };
 
   const pendingJobs = jobs.filter(j => 
@@ -122,6 +120,10 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
 
   const handleWarehouseAuth = (approved: boolean) => {
     if (!signingWarehouse) return;
+    if (!isWarehouseChecklistApprover) {
+      alert("Only OPS-ADMIN-01 is authorized to sign and approve warehouse checklists.");
+      return;
+    }
     const { item, type } = signingWarehouse;
 
     try {
@@ -347,7 +349,7 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
                ) : (
                 <div className="px-6 py-4 bg-slate-50 rounded-2xl border border-dashed border-slate-200 text-center">
                   <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest leading-none mb-1">Restricted Access</p>
-                  <p className="text-[9px] font-bold text-slate-500 uppercase tracking-tight">Ops Incharge (Karthik / Reena) Signature Required</p>
+                  <p className="text-[9px] font-bold text-slate-500 uppercase tracking-tight">OPS-ADMIN-01 Signature Required</p>
                 </div>
                )}
             </div>
