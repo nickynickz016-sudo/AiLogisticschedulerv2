@@ -107,6 +107,21 @@ export const isMultiDayJob = (job: any): boolean => {
   return false;
 };
 
+export const normalizeResourceName = (name?: string | null): string => {
+  if (!name || typeof name !== 'string') return '';
+  return name.replace(/\s+/g, ' ').trim();
+};
+
+export const normalizeResourceKey = (name?: string | null): string => {
+  return normalizeResourceName(name).toLowerCase();
+};
+
+export const resourceNamesMatch = (a?: string | null, b?: string | null): boolean => {
+  const ka = normalizeResourceKey(a);
+  const kb = normalizeResourceKey(b);
+  return Boolean(ka && kb && ka === kb);
+};
+
 const memoryStorage = new Map<string, string>();
 
 export const safeLocalStorage = {
@@ -143,14 +158,12 @@ export const safeLocalStorage = {
     try {
       localStorage.setItem(key, payload);
     } catch (e) {
-      // Attempt quota recovery
+      // Attempt quota recovery without prematurely deleting user confirmation/lost-reason records
       try {
         const keysToRemove: string[] = [];
         for (let i = 0; i < localStorage.length; i++) {
           const k = localStorage.key(i);
           if (k && (
-            k.startsWith('job_confirmed_') || 
-            k.startsWith('survey_lost_reason_') || 
             k.startsWith('survey_alert_sent_') || 
             k.startsWith('notifications_') || 
             k.startsWith('jobs_snapshot_') ||

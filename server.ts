@@ -1,6 +1,5 @@
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { google } from 'googleapis';
 import cookieParser from 'cookie-parser';
 import path from 'path';
 import dotenv from 'dotenv';
@@ -16,18 +15,22 @@ const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
 const APP_URL = process.env.APP_URL || `http://localhost:${PORT}`;
 
-const oauth2Client = new google.auth.OAuth2(
-  GOOGLE_CLIENT_ID,
-  GOOGLE_CLIENT_SECRET,
-  `${APP_URL}/api/auth/google/callback`
-);
+const getOAuth2Client = async () => {
+  const { google } = await import('googleapis');
+  return new google.auth.OAuth2(
+    GOOGLE_CLIENT_ID,
+    GOOGLE_CLIENT_SECRET,
+    `${APP_URL}/api/auth/google/callback`
+  );
+};
 
 // API Routes
-app.get('/api/auth/google/url', (req, res) => {
+app.get('/api/auth/google/url', async (req, res) => {
   if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
     return res.status(500).json({ error: 'Google OAuth credentials not configured' });
   }
   
+  const oauth2Client = await getOAuth2Client();
   const url = oauth2Client.generateAuthUrl({
     access_type: 'offline',
     scope: ['https://www.googleapis.com/auth/calendar.events'],
@@ -43,6 +46,7 @@ app.get('/api/auth/google/callback', async (req, res) => {
   }
 
   try {
+    const oauth2Client = await getOAuth2Client();
     const { tokens } = await oauth2Client.getToken(code as string);
     // Send tokens back to the client via postMessage
     res.send(`
@@ -256,11 +260,18 @@ app.get('/api/reports', validateBranchContext, async (req, res) => {
 // Vite Middleware
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
+    const vitePromise = createViteServer({
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));

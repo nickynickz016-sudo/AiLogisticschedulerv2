@@ -1,8 +1,9 @@
 
 import React, { useState, useEffect } from 'react';
 import { Personnel, Vehicle } from '../types';
-import { Plus, X, Users, Truck, ShieldAlert, IdCard, Trash2, Fingerprint, CreditCard, User, CheckCircle2, Edit2, Loader2, Search, Building2, Phone, Mail, UserCheck, ExternalLink } from 'lucide-react';
+import { Plus, X, Users, Truck, ShieldAlert, IdCard, Trash2, Fingerprint, CreditCard, User, CheckCircle2, Edit2, Loader2, Search, Building2, Phone, Mail, UserCheck, ExternalLink, AlertTriangle } from 'lucide-react';
 import { supabase } from '../supabaseClient';
+import { normalizeResourceName } from '../utils';
 
 export interface OutsourceVendor {
   id?: string;
@@ -41,6 +42,7 @@ export const ResourceManager: React.FC<ResourceManagerProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
+  const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<{ type: 'personnel' | 'vehicle' | 'vendor'; id: string; name: string; vendor?: OutsourceVendor } | null>(null);
 
   // Outsource Vendors State
   const [outsourceVendors, setOutsourceVendors] = useState<OutsourceVendor[]>([
@@ -253,9 +255,14 @@ export const ResourceManager: React.FC<ResourceManagerProps> = ({
           return;
         }
 
+        const cleanName = normalizeResourceName(personForm.name);
         const personnelPayload = {
           ...personForm,
-          license_number: personForm.type === 'Driver' ? personForm.license_number : null
+          name: cleanName,
+          employee_id: personForm.employee_id.trim(),
+          emirates_id: personForm.emirates_id.trim(),
+          vendor_name: personForm.vendor_name ? personForm.vendor_name.trim() : '',
+          license_number: personForm.type === 'Driver' ? personForm.license_number.trim() : null
         };
 
         // If tagging an outsource vendor that isn't in database yet, save it automatically
@@ -316,11 +323,18 @@ export const ResourceManager: React.FC<ResourceManagerProps> = ({
           }
         }
 
+        const cleanVehiclePayload = {
+          ...vehicleForm,
+          name: normalizeResourceName(vehicleForm.name),
+          plate: normalizeResourceName(vehicleForm.plate),
+          vendor_name: vehicleForm.vendor_name ? vehicleForm.vendor_name.trim() : ''
+        };
+
         if (isEditing && editingId && onEditVehicle) {
-            const res = await onEditVehicle({ id: editingId, ...vehicleForm } as Vehicle);
+            const res = await onEditVehicle({ id: editingId, ...cleanVehiclePayload } as Vehicle);
             if (res === false) success = false;
         } else {
-            const res = await onAddVehicle(vehicleForm);
+            const res = await onAddVehicle(cleanVehiclePayload);
             if (res === false) success = false;
         }
       }
@@ -336,18 +350,28 @@ export const ResourceManager: React.FC<ResourceManagerProps> = ({
     }
   };
 
-  const handleDeleteVendor = async (vendor: OutsourceVendor) => {
-    if (!confirm(`Are you sure you want to delete vendor "${vendor.name}"?`)) return;
-    setOutsourceVendors(prev => prev.filter(v => v.name !== vendor.name));
-    try {
-      if (vendor.id) {
-        await supabase.from('vendors').delete().eq('id', vendor.id);
-      } else {
-        await supabase.from('vendors').delete().eq('name', vendor.name);
+  const executeDeleteConfirmed = async () => {
+    if (!confirmDeleteTarget) return;
+    const target = confirmDeleteTarget;
+    setConfirmDeleteTarget(null);
+
+    if (target.type === 'personnel') {
+      onDeletePersonnel(target.id);
+    } else if (target.type === 'vehicle') {
+      onDeleteVehicle(target.id);
+    } else if (target.type === 'vendor' && target.vendor) {
+      const vendor = target.vendor;
+      setOutsourceVendors(prev => prev.filter(v => v.name !== vendor.name));
+      try {
+        if (vendor.id) {
+          await supabase.from('vendors').delete().eq('id', vendor.id);
+        } else {
+          await supabase.from('vendors').delete().eq('name', vendor.name);
+        }
+        onLogActivity?.('DELETE', 'Vendor', vendor.name, `Deleted outsource vendor "${vendor.name}"`, vendor.name, vendor);
+      } catch (err) {
+        console.error('Failed to delete vendor from database:', err);
       }
-      onLogActivity?.('DELETE', 'Vendor', vendor.name, `Deleted outsource vendor "${vendor.name}"`, vendor.name, vendor);
-    } catch (err) {
-      console.error('Failed to delete vendor from database:', err);
     }
   };
 
@@ -393,7 +417,7 @@ export const ResourceManager: React.FC<ResourceManagerProps> = ({
                 <Edit2 className="w-4 h-4" />
               </button>
               <button 
-                onClick={() => onDeletePersonnel(p.id)}
+                onClick={() => setConfirmDeleteTarget({ type: 'personnel', id: p.id, name: p.name })}
                 className="p-1.5 text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition-all"
                 title="Delete Crew Member"
               >
@@ -483,7 +507,7 @@ export const ResourceManager: React.FC<ResourceManagerProps> = ({
                           {v.status || 'Active'}
                         </span>
                         <button 
-                          onClick={() => handleDeleteVendor(v)}
+                          onClick={() => setConfirmDeleteTarget({ type: 'vendor', id: v.id || v.name, name: v.name, vendor: v })}
                           className="p-1.5 text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition-all"
                           title="Delete Outsource Vendor"
                         >
@@ -571,7 +595,7 @@ export const ResourceManager: React.FC<ResourceManagerProps> = ({
                           <Edit2 className="w-4 h-4" />
                         </button>
                         <button 
-                          onClick={() => onDeleteVehicle(v.id)}
+                          onClick={() => setConfirmDeleteTarget({ type: 'vehicle', id: v.id, name: `${v.name} (${v.plate})` })}
                           className="p-1.5 text-slate-300 hover:text-rose-500 hover:bg-rose-100 rounded-lg transition-all"
                           title="Delete Fleet Unit"
                         >
@@ -833,6 +857,43 @@ export const ResourceManager: React.FC<ResourceManagerProps> = ({
                  </div>
               </form>
            </div>
+        </div>
+      )}
+
+      {confirmDeleteTarget && (
+        <div className="fixed inset-0 z-[130] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-150">
+          <div className="bg-white rounded-3xl w-full max-w-md shadow-2xl border border-slate-200 p-8 space-y-6">
+            <div className="flex items-start gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-100 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-6 h-6 text-rose-600" />
+              </div>
+              <div>
+                <h3 className="text-lg font-black text-slate-800 uppercase tracking-tight">
+                  Remove {confirmDeleteTarget.type === 'personnel' ? 'Crew Member' : confirmDeleteTarget.type === 'vehicle' ? 'Fleet Unit' : 'Outsource Vendor'}?
+                </h3>
+                <p className="text-sm font-bold text-slate-700 mt-1">"{confirmDeleteTarget.name}"</p>
+                <p className="text-xs text-slate-500 mt-2 leading-relaxed">
+                  Removing this resource removes them from future dispatch pools; existing historical jobs retain the assigned name.
+                </p>
+              </div>
+            </div>
+            <div className="flex gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteTarget(null)}
+                className="flex-1 py-3.5 rounded-xl border border-slate-200 text-slate-600 font-bold uppercase text-[10px] tracking-widest hover:bg-slate-50 transition-all"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={executeDeleteConfirmed}
+                className="flex-1 py-3.5 rounded-xl bg-rose-600 text-white font-bold uppercase text-[10px] tracking-widest hover:bg-rose-700 shadow-lg shadow-rose-200 transition-all"
+              >
+                Confirm Remove
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

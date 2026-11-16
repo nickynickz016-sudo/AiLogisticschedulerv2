@@ -102,6 +102,36 @@ export const Inventory: React.FC<InventoryProps> = ({
   const [costingEndDate, setCostingEndDate] = useState<string>(new Date().toISOString().split('T')[0]);
   const [isExporting, setIsExporting] = useState(false);
 
+  // Monthly Stock Report State & Target Month Selection
+  const [showMonthlyReportModal, setShowMonthlyReportModal] = useState(false);
+  const [selectedReportMonth, setSelectedReportMonth] = useState<string>(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  });
+
+  const formatMonthLabel = (ymString: string) => {
+    if (!ymString || !ymString.includes('-')) return '';
+    const [y, m] = ymString.split('-').map(Number);
+    const d = new Date(y, m - 1, 1);
+    return d.toLocaleString('default', { month: 'long', year: 'numeric' });
+  };
+
+  const getRecentMonthsList = () => {
+    const result: Array<{ label: string; value: string; isCurrent: boolean }> = [];
+    const now = new Date();
+    for (let i = 0; i < 12; i++) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      const label = d.toLocaleString('default', { month: 'long', year: 'numeric' });
+      result.push({
+        label: i === 0 ? `Current Month (${label})` : label,
+        value,
+        isCurrent: i === 0
+      });
+    }
+    return result;
+  };
+
   // Price History State
   const [showPriceModal, setShowPriceModal] = useState<number | null>(null);
   const [newPrice, setNewPrice] = useState<number>(0);
@@ -201,7 +231,9 @@ export const Inventory: React.FC<InventoryProps> = ({
     try {
       let sheetQuery = supabase.from('job_cost_sheets').select('*');
       if (activeBranch) {
-        sheetQuery = sheetQuery.eq('branch', activeBranch);
+        sheetQuery = activeBranch === 'UAE'
+          ? sheetQuery.or('branch.eq.UAE,branch.is.null')
+          : sheetQuery.eq('branch', activeBranch);
       }
       let { data, error } = await sheetQuery;
       
@@ -216,7 +248,11 @@ export const Inventory: React.FC<InventoryProps> = ({
 
       // Query database jobs and import clearance to build complete lookup list
       let impQuery = supabase.from('import_clearance_cost_sheets').select('*');
-      if (activeBranch) impQuery = impQuery.eq('branch', activeBranch);
+      if (activeBranch) {
+        impQuery = activeBranch === 'UAE'
+          ? impQuery.or('branch.eq.UAE,branch.is.null')
+          : impQuery.eq('branch', activeBranch);
+      }
       let { data: importClearanceSheets, error: impErr } = await impQuery;
       if (impErr && (impErr.message?.includes('branch') || impErr.code === '42703')) {
         const impFb = await supabase.from('import_clearance_cost_sheets').select('*');
@@ -279,7 +315,9 @@ export const Inventory: React.FC<InventoryProps> = ({
       .order('id', { ascending: true });
     
     if (activeBranch) {
-      query = query.eq('branch', activeBranch);
+      query = activeBranch === 'UAE'
+        ? query.or('branch.eq.UAE,branch.is.null')
+        : query.eq('branch', activeBranch);
     }
 
     let { data, error } = await query;
@@ -800,7 +838,7 @@ export const Inventory: React.FC<InventoryProps> = ({
     }
   };
 
-  const handleExportMonthlyStockReport = async () => {
+  const handleExportMonthlyStockReport = async (targetMonthOverride?: string) => {
     if (items.length === 0) {
       setNotification({ message: "No inventory items found to export.", type: 'error' });
       return;
@@ -808,17 +846,29 @@ export const Inventory: React.FC<InventoryProps> = ({
 
     setIsExporting(true);
     try {
-      // 1. Determine Target Month and Year from reportStartDate (defaulting to current month)
-      const baseDate = reportStartDate ? new Date(reportStartDate) : new Date();
-      const targetYear = baseDate.getFullYear();
-      const targetMonth = baseDate.getMonth() + 1; // 1 to 12
+      // 1. Determine Target Month and Year
+      // Priority: targetMonthOverride -> selectedReportMonth -> reportStartDate -> current month
+      const monthInput = targetMonthOverride || selectedReportMonth || (reportStartDate ? reportStartDate.substring(0, 7) : '');
+      let targetYear: number;
+      let targetMonth: number; // 1 to 12
 
-      // Opening date: 1st of the month
+      if (monthInput && monthInput.includes('-')) {
+        const parts = monthInput.split('-');
+        targetYear = parseInt(parts[0], 10);
+        targetMonth = parseInt(parts[1], 10);
+      } else {
+        const now = new Date();
+        targetYear = now.getFullYear();
+        targetMonth = now.getMonth() + 1;
+      }
+
+      // Opening date: 1st of the month (00:00)
       const firstOfMonth = `${targetYear}-${String(targetMonth).padStart(2, '0')}-01`;
-      // Closing date: End of the month (last calendar day)
+      // Closing date: End of the month (last calendar day, 23:59)
       const lastDayOfMonth = new Date(targetYear, targetMonth, 0).getDate();
       const endOfMonth = `${targetYear}-${String(targetMonth).padStart(2, '0')}-${String(lastDayOfMonth).padStart(2, '0')}`;
-      const monthLabel = baseDate.toLocaleString('default', { month: 'long', year: 'numeric' });
+      const monthDateObj = new Date(targetYear, targetMonth - 1, 1);
+      const monthLabel = monthDateObj.toLocaleString('default', { month: 'long', year: 'numeric' });
 
       // 2. Fetch all Job Cost Sheets
       const { data: allSheets, error: sError } = await supabase
@@ -889,7 +939,7 @@ export const Inventory: React.FC<InventoryProps> = ({
         }
       });
 
-      // 4. Calculate for every inventory item: Opening Stock on 1st of month & Closing Stock at end of month
+      // 4. Calculate Beginning of Month Stock & End of Month Stock for every material
       let grandTotalOpeningStock = 0;
       let grandTotalPurchased = 0;
       let grandTotalAvailable = 0;
@@ -899,6 +949,9 @@ export const Inventory: React.FC<InventoryProps> = ({
       let grandTotalPurchasedValue = 0;
       let grandTotalConsumedValue = 0;
       let grandTotalClosingValue = 0;
+
+      const beginColName = `Beginning of Month Stock (01/${String(targetMonth).padStart(2, '0')}/${targetYear})`;
+      const endColName = `End of Month Stock (${String(lastDayOfMonth).padStart(2, '0')}/${String(targetMonth).padStart(2, '0')}/${targetYear})`;
 
       const balanceSheetData: any[] = items.map((item, idx) => {
         const invId = Number(item.id);
@@ -912,11 +965,11 @@ export const Inventory: React.FC<InventoryProps> = ({
         const liveStock = Number(item.stock || 0);
 
         // Closing stock on end of month:
-        // Stock at month-end = liveStock + (consumed after month) - (purchased after month)
+        // Live stock + (consumed after month) - (purchased after month)
         let closingStock = Math.max(0, liveStock + consumedAfter - purchasedAfter);
         
         // Opening stock on 1st of month:
-        // Opening stock (1st) = Closing stock (End) - Purchased in month + Consumed in month
+        // Closing stock (End) - Purchased in month + Consumed in month
         let openingStock = Math.max(0, closingStock - purchasedInMonth + consumedInMonth);
 
         // Double check against item.opening_stock if item has no prior transactions
@@ -949,17 +1002,17 @@ export const Inventory: React.FC<InventoryProps> = ({
           'Material Description': item.description,
           'Unit': item.unit || 'Pcs',
           'Unit Price (AED)': Number(rate.toFixed(2)),
-          'Opening Stock (1st of Month)': openingStock,
-          'Purchased Stock (In Month)': purchasedInMonth,
+          [beginColName]: openingStock,
+          'Purchased Stock (During Month)': purchasedInMonth,
           'Total Available Stock': totalAvailable,
-          'Consumed Stock (In Month)': consumedInMonth,
-          'Closing Stock (End of Month)': closingStock,
-          'Opening Value (AED)': openingValue,
-          'Purchased Value (AED)': purchasedValue,
-          'Consumed Value (AED)': consumedValue,
-          'Closing Value (AED)': closingValue,
-          'Critical Level': item.critical_stock || 0,
-          'Stock Health': isCritical ? 'CRITICAL - REORDER' : 'HEALTHY'
+          'Consumed Stock (During Month)': consumedInMonth,
+          [endColName]: closingStock,
+          'Beginning Stock Value (AED)': openingValue,
+          'Purchased Stock Value (AED)': purchasedValue,
+          'Consumed Stock Value (AED)': consumedValue,
+          'End of Month Stock Value (AED)': closingValue,
+          'Critical Minimum Level': item.critical_stock || 0,
+          'Stock Health Status': isCritical ? 'CRITICAL - REORDER' : 'HEALTHY'
         };
       });
 
@@ -970,31 +1023,33 @@ export const Inventory: React.FC<InventoryProps> = ({
         'Material Description': `All ${items.length} Materials Combined`,
         'Unit': '',
         'Unit Price (AED)': '',
-        'Opening Stock (1st of Month)': grandTotalOpeningStock,
-        'Purchased Stock (In Month)': grandTotalPurchased,
+        [beginColName]: grandTotalOpeningStock,
+        'Purchased Stock (During Month)': grandTotalPurchased,
         'Total Available Stock': grandTotalAvailable,
-        'Consumed Stock (In Month)': grandTotalConsumed,
-        'Closing Stock (End of Month)': grandTotalClosingStock,
-        'Opening Value (AED)': Number(grandTotalOpeningValue.toFixed(2)),
-        'Purchased Value (AED)': Number(grandTotalPurchasedValue.toFixed(2)),
-        'Consumed Value (AED)': Number(grandTotalConsumedValue.toFixed(2)),
-        'Closing Value (AED)': Number(grandTotalClosingValue.toFixed(2)),
-        'Critical Level': '',
-        'Stock Health': ''
+        'Consumed Stock (During Month)': grandTotalConsumed,
+        [endColName]: grandTotalClosingStock,
+        'Beginning Stock Value (AED)': Number(grandTotalOpeningValue.toFixed(2)),
+        'Purchased Stock Value (AED)': Number(grandTotalPurchasedValue.toFixed(2)),
+        'Consumed Stock Value (AED)': Number(grandTotalConsumedValue.toFixed(2)),
+        'End of Month Stock Value (AED)': Number(grandTotalClosingValue.toFixed(2)),
+        'Critical Minimum Level': '',
+        'Stock Health Status': ''
       });
 
       // Sheet 2: Executive Monthly Summary
       const summarySheetData = [
-        { 'Metric': 'Report Title', 'Details': 'Monthly Inventory Opening & Closing Stock Reconciliation' },
+        { 'Metric': 'Report Title', 'Details': 'Monthly Inventory Beginning & Ending Stock Reconciliation' },
         { 'Metric': 'Hub / Branch', 'Details': `${BRANCHES[activeBranch]?.name || activeBranch} (${activeBranch})` },
         { 'Metric': 'Target Month', 'Details': monthLabel },
-        { 'Metric': 'Period Covered', 'Details': `1st of Month (${firstOfMonth}) to End of Month (${endOfMonth})` },
+        { 'Metric': 'Beginning Date (1st of Month)', 'Details': `01/${String(targetMonth).padStart(2, '0')}/${targetYear} (${firstOfMonth})` },
+        { 'Metric': 'Ending Date (End of Month)', 'Details': `${String(lastDayOfMonth).padStart(2, '0')}/${String(targetMonth).padStart(2, '0')}/${targetYear} (${endOfMonth})` },
         { 'Metric': 'Total Materials Managed', 'Details': items.length },
-        { 'Metric': 'Total Opening Stock Valuation', 'Details': `${grandTotalOpeningValue.toLocaleString(undefined, { minimumFractionDigits: 2 })} AED` },
+        { 'Metric': 'Total Beginning Stock Valuation', 'Details': `${grandTotalOpeningValue.toLocaleString(undefined, { minimumFractionDigits: 2 })} AED` },
         { 'Metric': 'Total Purchased Valuation (In Month)', 'Details': `${grandTotalPurchasedValue.toLocaleString(undefined, { minimumFractionDigits: 2 })} AED` },
         { 'Metric': 'Total Consumed Material Cost (In Month)', 'Details': `${grandTotalConsumedValue.toLocaleString(undefined, { minimumFractionDigits: 2 })} AED` },
-        { 'Metric': 'Total Closing Stock Valuation (End of Month)', 'Details': `${grandTotalClosingValue.toLocaleString(undefined, { minimumFractionDigits: 2 })} AED` },
+        { 'Metric': 'Total End of Month Stock Valuation', 'Details': `${grandTotalClosingValue.toLocaleString(undefined, { minimumFractionDigits: 2 })} AED` },
         { 'Metric': 'Net Stock Value Variance', 'Details': `${(grandTotalClosingValue - grandTotalOpeningValue).toLocaleString(undefined, { minimumFractionDigits: 2 })} AED` },
+        { 'Metric': 'Reconciliation Logic', 'Details': 'Beginning Stock + Purchases - Consumed = Ending Stock' },
         { 'Metric': 'Generated On', 'Details': new Date().toLocaleString() },
         { 'Metric': 'Generated By', 'Details': currentUser?.name || 'Administrator' }
       ];
@@ -1010,16 +1065,16 @@ export const Inventory: React.FC<InventoryProps> = ({
         { wch: 38 }, // Material Description
         { wch: 10 }, // Unit
         { wch: 16 }, // Unit Price (AED)
-        { wch: 26 }, // Opening Stock (1st of Month)
-        { wch: 24 }, // Purchased Stock (In Month)
+        { wch: 30 }, // Beginning of Month Stock
+        { wch: 24 }, // Purchased Stock (During Month)
         { wch: 22 }, // Total Available Stock
-        { wch: 24 }, // Consumed Stock (In Month)
-        { wch: 26 }, // Closing Stock (End of Month)
-        { wch: 20 }, // Opening Value (AED)
-        { wch: 20 }, // Purchased Value (AED)
-        { wch: 22 }, // Consumed Value (AED)
-        { wch: 20 }, // Closing Value (AED)
-        { wch: 14 }, // Critical Level
+        { wch: 24 }, // Consumed Stock (During Month)
+        { wch: 30 }, // End of Month Stock
+        { wch: 22 }, // Beginning Stock Value (AED)
+        { wch: 22 }, // Purchased Stock Value (AED)
+        { wch: 22 }, // Consumed Stock Value (AED)
+        { wch: 22 }, // End of Month Stock Value (AED)
+        { wch: 16 }, // Critical Level
         { wch: 22 }  // Stock Health
       ];
       XLSX.utils.book_append_sheet(workbook, worksheet1, "Monthly Stock Balance");
@@ -1060,7 +1115,7 @@ export const Inventory: React.FC<InventoryProps> = ({
       window.URL.revokeObjectURL(url);
 
       setNotification({
-        message: `Monthly Stock Report exported for ${monthLabel} (1st of month to end of month).`,
+        message: `Monthly Stock Report exported for ${monthLabel} (Beginning: 01/${String(targetMonth).padStart(2, '0')} to End: ${String(lastDayOfMonth).padStart(2, '0')}/${String(targetMonth).padStart(2, '0')}).`,
         type: 'success'
       });
     } catch (error: any) {
@@ -2480,9 +2535,9 @@ export const Inventory: React.FC<InventoryProps> = ({
                       <span>Export</span>
                   </button>
                   <button 
-                      onClick={handleExportMonthlyStockReport}
+                      onClick={() => setShowMonthlyReportModal(true)}
                       disabled={isExporting}
-                      title="Export Monthly Opening & Closing Stock Report (1st of month to month-end)"
+                      title="Select month to download Beginning (1st) and End of Month stock report"
                       className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 bg-indigo-600 text-white px-3.5 py-2.5 rounded-xl text-[9px] font-black uppercase tracking-widest hover:bg-indigo-700 transition-all disabled:opacity-50 active:scale-95 shadow-lg shadow-indigo-100 cursor-pointer"
                   >
                       {isExporting ? <Loader2 className="w-3 h-3 animate-spin" /> : <FileSpreadsheet className="w-3.5 h-3.5" />}
@@ -4357,6 +4412,164 @@ export const Inventory: React.FC<InventoryProps> = ({
                 className="px-6 py-2.5 bg-slate-900 text-white font-black uppercase text-xs tracking-wider rounded-xl hover:bg-slate-800 transition-all cursor-pointer"
               >
                 Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Monthly Stock Report Selector & Downloader Modal */}
+      {showMonthlyReportModal && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[115] flex items-center justify-center p-4 animate-in fade-in duration-200">
+          <div className="bg-white rounded-[2rem] w-full max-w-xl shadow-2xl overflow-hidden border border-slate-100 flex flex-col scale-in-center">
+            {/* Header */}
+            <div className="p-6 bg-gradient-to-r from-indigo-50 to-blue-50 border-b border-indigo-100/80 flex items-center justify-between">
+              <div className="flex items-center gap-3.5">
+                <div className="w-11 h-11 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shadow-md shadow-indigo-200 shrink-0">
+                  <FileSpreadsheet className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-black text-slate-900 tracking-tight leading-none">
+                    Monthly Stock Report
+                  </h3>
+                  <p className="text-[11px] font-bold text-indigo-700 uppercase tracking-wider mt-1">
+                    Beginning of Month (1st) & End of Month Stock Reconciliation
+                  </p>
+                </div>
+              </div>
+              <button 
+                onClick={() => setShowMonthlyReportModal(false)}
+                className="p-2 hover:bg-white/80 rounded-xl text-slate-400 hover:text-slate-600 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div className="p-6 sm:p-7 space-y-6">
+              {/* Month Picker Control */}
+              <div className="space-y-2">
+                <label className="text-[11px] font-black text-slate-500 uppercase tracking-wider block">
+                  Select Target Month & Year
+                </label>
+                <div className="flex items-center gap-3">
+                  <div className="relative flex-1">
+                    <Calendar className="w-4 h-4 text-indigo-600 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input 
+                      type="month"
+                      value={selectedReportMonth}
+                      onChange={(e) => setSelectedReportMonth(e.target.value)}
+                      className="w-full pl-10 pr-4 py-3 bg-slate-50 border-2 border-indigo-100 rounded-xl text-sm font-black text-slate-800 outline-none focus:border-indigo-500 transition-colors cursor-pointer"
+                    />
+                  </div>
+                  <span className="text-xs font-black px-3 py-2.5 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200">
+                    {formatMonthLabel(selectedReportMonth)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Quick Preset Buttons */}
+              <div className="space-y-1.5">
+                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest block">
+                  Quick Select Month
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {getRecentMonthsList().slice(0, 6).map((m) => {
+                    const isSelected = selectedReportMonth === m.value;
+                    return (
+                      <button
+                        key={m.value}
+                        type="button"
+                        onClick={() => setSelectedReportMonth(m.value)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                          isSelected
+                            ? 'bg-indigo-600 text-white shadow-md shadow-indigo-200'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Live Preview Card */}
+              {(() => {
+                const [y, m] = (selectedReportMonth || '').split('-').map(Number);
+                const firstStr = y && m ? `01/${String(m).padStart(2, '0')}/${y}` : '-';
+                const lastDayNum = y && m ? new Date(y, m, 0).getDate() : 30;
+                const lastStr = y && m ? `${String(lastDayNum).padStart(2, '0')}/${String(m).padStart(2, '0')}/${y}` : '-';
+
+                return (
+                  <div className="p-4 sm:p-5 bg-gradient-to-br from-indigo-50/70 via-white to-slate-50 rounded-2xl border border-indigo-100 space-y-3 shadow-xs">
+                    <div className="flex items-center justify-between border-b border-indigo-100/60 pb-2.5">
+                      <span className="text-xs font-black text-indigo-950 uppercase tracking-wide">
+                        Report Period Breakdown
+                      </span>
+                      <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                        {BRANCHES[activeBranch]?.name || activeBranch} Hub
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3 text-left">
+                      <div className="p-3 bg-white rounded-xl border border-slate-100 shadow-2xs">
+                        <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
+                          Beginning of Month
+                        </span>
+                        <div className="flex items-center gap-1.5 mt-0.5">
+                          <span className="text-sm font-black text-slate-800">{firstStr}</span>
+                          <span className="text-[9px] font-bold text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded">1st Day</span>
+                        </div>
+                        <p className="text-[10px] text-slate-500 font-medium mt-1">
+                          Opening stock as of 00:00
+                        </p>
+                      </div>
+
+                      <div className="p-3 bg-white rounded-xl border border-slate-100 shadow-2xs">
+                        <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
+                          End of Month
+                        </span>
+                        <div className="flex items-center gap-1.5 mt-0.5">
+                          <span className="text-sm font-black text-slate-800">{lastStr}</span>
+                          <span className="text-[9px] font-bold text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded">Month End</span>
+                        </div>
+                        <p className="text-[10px] text-slate-500 font-medium mt-1">
+                          Closing stock balance as of 23:59
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="p-2.5 bg-indigo-50/50 rounded-xl border border-indigo-100/50 text-[11px] text-slate-600 font-medium flex items-center justify-between">
+                      <span>Formula: <strong>Beginning Stock + Inflow - Consumed = Ending Stock</strong></span>
+                      <span className="text-[10px] font-bold text-indigo-700 bg-white px-2 py-0.5 rounded shadow-2xs">{items.length} Materials</span>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Footer Buttons */}
+            <div className="p-6 bg-slate-50/80 border-t border-slate-100 flex items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setShowMonthlyReportModal(false)}
+                disabled={isExporting}
+                className="px-5 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider text-slate-600 hover:bg-slate-200 transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await handleExportMonthlyStockReport(selectedReportMonth);
+                  setShowMonthlyReportModal(false);
+                }}
+                disabled={isExporting}
+                className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-2 transition-all shadow-lg shadow-indigo-200 disabled:opacity-50 cursor-pointer"
+              >
+                {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileDown className="w-4 h-4" />}
+                <span>{isExporting ? 'Generating Report...' : `Download ${formatMonthLabel(selectedReportMonth)} Report`}</span>
               </button>
             </div>
           </div>

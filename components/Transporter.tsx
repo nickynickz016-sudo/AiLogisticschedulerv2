@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Job, JobStatus, UserProfile, Personnel, Vehicle, Priority } from '../types';
 import { Plus, X, Bus, User, MapPin, Navigation, Trash2, Edit2, CheckCircle2, AlertCircle, ArrowRight, Users, Settings, Camera, Loader2, RefreshCw } from 'lucide-react';
 import { GoogleGenAI } from "@google/genai";
-import { getUAEToday } from '../utils';
+import { getUAEToday, normalizeResourceName, resourceNamesMatch } from '../utils';
 import html2canvas from 'html2canvas';
 
 interface TransporterProps {
@@ -50,7 +50,7 @@ export const Transporter: React.FC<TransporterProps> = ({
   const transporterJobs = jobs.filter(j => (j.is_transporter || j.id.startsWith('TR-')) && j.job_date === selectedDate);
 
   const drivers = personnel.filter(p => p.type && (p.type.trim() === 'Driver' || p.type.trim() === 'Team Leader'));
-  const availableCrew = personnel.filter(p => p.type && p.type.trim() !== 'Driver'); // Everyone else can be crew
+  const availableCrew = personnel.filter(p => (p.type || '').trim() !== 'Driver'); // Everyone else can be crew
 
   useEffect(() => {
     if (!isEditing && !showModal) {
@@ -123,12 +123,15 @@ export const Transporter: React.FC<TransporterProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     
+    const cleanVehicle = normalizeResourceName(newService.vehicle);
+    const cleanDriver = normalizeResourceName(newService.driver);
+    const cleanCrew = Array.from(new Set(newService.crew.map(normalizeResourceName).filter(Boolean)));
     const payload = {
-      shipper_name: `Transport: ${newService.vehicle}`, // Use as title
+      shipper_name: `Transport: ${cleanVehicle}`, // Use as title
       job_date: newService.job_date,
-      vehicles: [newService.vehicle],
-      team_leader: newService.driver, // Using team_leader field for driver
-      writer_crew: newService.crew,
+      vehicles: cleanVehicle ? [cleanVehicle] : [],
+      team_leader: cleanDriver, // Using team_leader field for driver
+      writer_crew: cleanCrew,
       drop_off_locations: newService.drop_off_locations,
       transporter_status: newService.status,
       is_transporter: true,
@@ -180,9 +183,9 @@ export const Transporter: React.FC<TransporterProps> = ({
     setNewService({
       id: job.id,
       job_date: job.job_date,
-      vehicle: job.vehicles?.[0] || '',
-      driver: job.team_leader || '',
-      crew: job.writer_crew || [],
+      vehicle: normalizeResourceName(job.vehicles?.[0] || ''),
+      driver: normalizeResourceName(job.team_leader || ''),
+      crew: Array.from(new Set((job.writer_crew || []).map(normalizeResourceName).filter(Boolean))),
       drop_off_locations: job.drop_off_locations || [],
       status: job.transporter_status || 'Scheduled'
     });
@@ -191,10 +194,11 @@ export const Transporter: React.FC<TransporterProps> = ({
   };
 
   const toggleCrew = (name: string) => {
+    const cleanName = normalizeResourceName(name);
     setNewService(prev => {
-      const exists = prev.crew.includes(name);
-      if (exists) return { ...prev, crew: prev.crew.filter(c => c !== name) };
-      return { ...prev, crew: [...prev.crew, name] };
+      const exists = prev.crew.some(c => resourceNamesMatch(c, cleanName));
+      if (exists) return { ...prev, crew: prev.crew.filter(c => !resourceNamesMatch(c, cleanName)) };
+      return { ...prev, crew: [...prev.crew, cleanName] };
     });
   };
 
@@ -422,12 +426,15 @@ export const Transporter: React.FC<TransporterProps> = ({
                <div className="space-y-3">
                   <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">Select Crew Members</label>
                   <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 max-h-40 overflow-y-auto custom-scrollbar grid grid-cols-2 md:grid-cols-3 gap-2">
-                     {availableCrew.map(c => (
-                        <label key={c.id} className={`flex items-center gap-2 px-3 py-2 rounded-lg border cursor-pointer transition-all ${newService.crew.includes(c.name) ? 'bg-blue-50 border-blue-200' : 'bg-white border-slate-200'}`}>
-                           <input type="checkbox" className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500" checked={newService.crew.includes(c.name)} onChange={() => toggleCrew(c.name)} />
+                     {availableCrew.map(c => {
+                        const isAssigned = newService.crew.some(n => resourceNamesMatch(n, c.name));
+                        return (
+                        <label key={c.id} className={`flex items-center gap-2 px-3 py-2 rounded-lg border cursor-pointer transition-all ${isAssigned ? 'bg-blue-50 border-blue-200' : 'bg-white border-slate-200'}`}>
+                           <input type="checkbox" className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500" checked={isAssigned} onChange={() => toggleCrew(c.name)} />
                            <span className="text-xs font-bold text-slate-700 truncate">{c.name}</span>
                         </label>
-                     ))}
+                        );
+                     })}
                   </div>
                </div>
 

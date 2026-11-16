@@ -1,6 +1,6 @@
 
 import React, { useState, useMemo, useRef, useEffect } from 'react';
-import { getUAEToday } from '../utils';
+import { getUAEToday, getCleanJobNo } from '../utils';
 import { Job, JobStatus, SystemSettings, JobCostSheet, CustomsStatus, BranchCode, BRANCHES, getBranchDetails, UserProfile, UserRole, Survey, SurveyStatus, AssignableSurveyor } from '../types';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
 import { Package, Clock, AlertCircle, TrendingUp, BarChart3, ArrowUpRight, Download, Loader2, Activity, Calendar, X, Filter, CalendarRange, ListFilter, Camera, DollarSign, FileText, PieChart as PieIcon, Globe, Users, Settings, Plus } from 'lucide-react';
@@ -68,6 +68,46 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [summaryStartDate, setSummaryStartDate] = useState(getUAEToday());
   const [summaryEndDate, setSummaryEndDate] = useState(getUAEToday());
   const [summaryMonth, setSummaryMonth] = useState(getUAEToday().slice(0, 7));
+
+  // SD (Service Delivery) Team Date-to-Date Filter State (Defaults to current month)
+  const [sdStartDate, setSdStartDate] = useState(() => {
+    const todayStr = getUAEToday();
+    return todayStr.slice(0, 7) + '-01'; // 1st of current month
+  });
+  const [sdEndDate, setSdEndDate] = useState(() => {
+    const todayDate = new Date();
+    // last day of current month
+    const lastDay = new Date(todayDate.getFullYear(), todayDate.getMonth() + 1, 0).toISOString().split('T')[0];
+    return lastDay;
+  });
+  const [sdDatePreset, setSdDatePreset] = useState<'ALL' | 'TODAY' | 'THIS_MONTH' | 'LAST_MONTH'>('THIS_MONTH');
+
+  const handleSetSdPreset = (preset: 'ALL' | 'TODAY' | 'THIS_MONTH' | 'LAST_MONTH') => {
+    setSdDatePreset(preset);
+    const todayStr = getUAEToday();
+    const [year, month] = todayStr.split('-').map(Number);
+
+    if (preset === 'ALL') {
+      setSdStartDate('');
+      setSdEndDate('');
+    } else if (preset === 'TODAY') {
+      setSdStartDate(todayStr);
+      setSdEndDate(todayStr);
+    } else if (preset === 'THIS_MONTH') {
+      const firstDay = `${year}-${String(month).padStart(2, '0')}-01`;
+      const lastDay = new Date(year, month, 0).toISOString().split('T')[0];
+      setSdStartDate(firstDay);
+      setSdEndDate(lastDay);
+    } else if (preset === 'LAST_MONTH') {
+      const lastMonthDate = new Date(year, month - 2, 1);
+      const lmYear = lastMonthDate.getFullYear();
+      const lmMonth = lastMonthDate.getMonth() + 1;
+      const firstDay = `${lmYear}-${String(lmMonth).padStart(2, '0')}-01`;
+      const lastDay = new Date(lmYear, lmMonth, 0).toISOString().split('T')[0];
+      setSdStartDate(firstDay);
+      setSdEndDate(lastDay);
+    }
+  };
   
   // Ref for the summary content to screenshot
   const summaryRef = useRef<HTMLDivElement>(null);
@@ -568,12 +608,159 @@ export const Dashboard: React.FC<DashboardProps> = ({
           )}
         </div>
 
+        {/* Date to Date Picker Bar for SD Executed Jobs */}
+        <div className="bg-white/80 backdrop-blur-xs p-3.5 sm:p-4 rounded-2xl border border-indigo-100 flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-xs">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-600 flex items-center justify-center shrink-0">
+              <CalendarRange className="w-4 h-4" />
+            </div>
+            <div>
+              <p className="text-xs font-black text-slate-800 flex items-center gap-1.5">
+                <span>Filter Executed Jobs by Date Range</span>
+                <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-full border border-indigo-100">
+                  1 Job No = 1 Count
+                </span>
+              </p>
+              <p className="text-[10px] font-medium text-slate-400">
+                Check how many unique jobs were executed by each SD between the chosen dates
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* Quick Presets */}
+            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+              {(['THIS_MONTH', 'LAST_MONTH', 'TODAY', 'ALL'] as const).map(preset => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => handleSetSdPreset(preset)}
+                  className={`px-2.5 py-1 text-[10px] font-black uppercase tracking-wider rounded-lg transition-all ${
+                    sdDatePreset === preset 
+                      ? 'bg-white text-indigo-700 shadow-xs' 
+                      : 'text-slate-500 hover:text-slate-900'
+                  }`}
+                >
+                  {preset === 'THIS_MONTH' ? 'This Month' : preset === 'LAST_MONTH' ? 'Last Month' : preset === 'TODAY' ? 'Today' : 'All Time'}
+                </button>
+              ))}
+            </div>
+
+            {/* Date to Date Inputs */}
+            <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-xl text-xs font-bold text-slate-700">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] uppercase font-black text-slate-400">From</span>
+                <input
+                  type="date"
+                  value={sdStartDate}
+                  onChange={(e) => {
+                    setSdStartDate(e.target.value);
+                    setSdDatePreset('ALL');
+                  }}
+                  className="bg-transparent text-xs font-bold text-slate-800 outline-none cursor-pointer"
+                  title="Start Date"
+                />
+              </div>
+              <span className="text-slate-300 font-black">→</span>
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] uppercase font-black text-slate-400">To</span>
+                <input
+                  type="date"
+                  value={sdEndDate}
+                  onChange={(e) => {
+                    setSdEndDate(e.target.value);
+                    setSdDatePreset('ALL');
+                  }}
+                  className="bg-transparent text-xs font-bold text-slate-800 outline-none cursor-pointer"
+                  title="End Date"
+                />
+              </div>
+              {(sdStartDate || sdEndDate) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSdStartDate('');
+                    setSdEndDate('');
+                    setSdDatePreset('ALL');
+                  }}
+                  className="p-1 hover:bg-slate-200 rounded-md text-slate-400 hover:text-slate-700 transition-colors ml-1"
+                  title="Clear date filter"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5 sm:gap-4">
           {assignableSurveyors.map((sd) => {
-            const sdSurveys = (surveys || []).filter(s => 
-              s.surveyor_name.toLowerCase() === sd.name.toLowerCase() &&
-              (s.branch ? s.branch === activeBranch : true)
+            // Find matched user profile if any
+            const matchedUser = users.find(u =>
+              u.employee_id?.toLowerCase() === sd.id.toLowerCase() ||
+              u.id?.toLowerCase() === sd.id.toLowerCase() ||
+              u.username?.toLowerCase() === sd.id.toLowerCase() ||
+              u.name?.toLowerCase() === sd.name.toLowerCase()
             );
+
+            // 1. Calculate UNIQUE Job Executed (submitted/requested by SD or linked via booked survey)
+            // Rule: 1 Job Number without prefix/suffix/multi-day tag counts as 1 only
+            const uniqueExecutedJobsSet = new Set<string>();
+
+            // Check jobs executed (status ACTIVE, not transporter) within date range
+            (jobs || []).forEach(j => {
+              if (j.status !== JobStatus.ACTIVE || j.is_transporter) return;
+              if (j.branch && j.branch !== activeBranch) return;
+
+              // Date to Date Filtering
+              if (sdStartDate && j.job_date < sdStartDate) return;
+              if (sdEndDate && j.job_date > sdEndDate) return;
+
+              const reqId = (j.requester_id || '').toLowerCase();
+              const isDirectRequester = 
+                reqId === sd.id.toLowerCase() ||
+                reqId === sd.name.toLowerCase() ||
+                (matchedUser && (
+                  reqId === (matchedUser.employee_id || '').toLowerCase() ||
+                  reqId === (matchedUser.id || '').toLowerCase() ||
+                  reqId === (matchedUser.username || '').toLowerCase() ||
+                  reqId === (matchedUser.name || '').toLowerCase()
+                ));
+
+              if (isDirectRequester) {
+                const cleanNo = getCleanJobNo(j.id) || j.title || j.id;
+                uniqueExecutedJobsSet.add(cleanNo);
+              }
+            });
+
+            // Also correlate with surveys booked by this SD that carry an executed job_number
+            const sdSurveys = (surveys || []).filter(s => {
+              const matchesSurveyor = s.surveyor_name.toLowerCase() === sd.name.toLowerCase();
+              const matchesBranch = s.branch ? s.branch === activeBranch : true;
+              if (!matchesSurveyor || !matchesBranch) return false;
+              if (sdStartDate && s.survey_date < sdStartDate) return false;
+              if (sdEndDate && s.survey_date > sdEndDate) return false;
+              return true;
+            });
+
+            sdSurveys.forEach(s => {
+              if (s.job_number && s.status === SurveyStatus.BOOKED) {
+                const cleanSurveyJobNo = getCleanJobNo(s.job_number);
+                // Verify if this job exists as executed in jobs within date range
+                const isExecuted = (jobs || []).some(j => 
+                  j.status === JobStatus.ACTIVE && 
+                  !j.is_transporter &&
+                  (sdStartDate ? j.job_date >= sdStartDate : true) &&
+                  (sdEndDate ? j.job_date <= sdEndDate : true) &&
+                  (getCleanJobNo(j.id) === cleanSurveyJobNo || j.id === s.job_number)
+                );
+                if (isExecuted) {
+                  uniqueExecutedJobsSet.add(cleanSurveyJobNo);
+                }
+              }
+            });
+
+            const uniqueJobExecutedCount = uniqueExecutedJobsSet.size;
             const booked = sdSurveys.filter(s => s.status === SurveyStatus.BOOKED).length;
             const pending = sdSurveys.filter(s => s.status === SurveyStatus.PENDING).length;
 
@@ -599,13 +786,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   </p>
                 </div>
 
-                <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] font-bold">
-                  <span className="text-slate-500">Booked: <strong className="text-emerald-600">{booked}</strong></span>
-                  {pending > 0 ? (
-                    <span className="text-amber-600">{pending} pend</span>
-                  ) : (
-                    <span className="text-slate-300 font-medium">0 pend</span>
-                  )}
+                <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-bold">
+                    <span className="text-slate-500">Job Executed:</span>
+                    <span className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-blue-50 text-blue-700 font-black">
+                      {uniqueJobExecutedCount}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] font-bold text-slate-400">
+                    <span>Surveys:</span>
+                    <span>
+                      <strong className="text-emerald-600 font-extrabold">{booked}</strong> booked
+                      {pending > 0 && <span className="text-amber-500 ml-1">• {pending} pend</span>}
+                    </span>
+                  </div>
                 </div>
               </div>
             );

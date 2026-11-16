@@ -114,7 +114,9 @@ export const Quotations: React.FC<QuotationsProps> = ({
           .order('created_at', { ascending: false });
 
         if (activeBranch) {
-          query = query.eq('branch', activeBranch);
+          query = activeBranch === 'UAE'
+            ? query.or('branch.eq.UAE,branch.is.null')
+            : query.eq('branch', activeBranch);
         }
 
         const { data, error } = await query;

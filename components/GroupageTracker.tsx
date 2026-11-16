@@ -132,23 +132,27 @@ export const GroupageTracker: React.FC<GroupageTrackerProps> = ({ currentUser, a
     setDbErrorMsg(null);
     try {
       if (dbMode === 'supabase') {
-        // Fetch Shippers with strict branch isolation
+        // Fetch Shippers with strict branch isolation (NULL defaults to UAE)
         let sQuery = supabase
           .from('groupage_shipper_entries')
           .select('*')
           .order('created_at', { ascending: false });
         if (activeBranch) {
-          sQuery = sQuery.eq('branch', activeBranch);
+          sQuery = activeBranch === 'UAE'
+            ? sQuery.or('branch.eq.UAE,branch.is.null')
+            : sQuery.eq('branch', activeBranch);
         }
         let { data: shipperData, error: shipperError } = await sQuery;
 
-        // Fetch Container Bookings with strict branch isolation
+        // Fetch Container Bookings with strict branch isolation (NULL defaults to UAE)
         let bQuery = supabase
           .from('groupage_container_bookings')
           .select('*')
           .order('created_at', { ascending: false });
         if (activeBranch) {
-          bQuery = bQuery.eq('branch', activeBranch);
+          bQuery = activeBranch === 'UAE'
+            ? bQuery.or('branch.eq.UAE,branch.is.null')
+            : bQuery.eq('branch', activeBranch);
         }
         let { data: bookingData, error: bookingError } = await bQuery;
 

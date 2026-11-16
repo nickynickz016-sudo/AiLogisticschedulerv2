@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect } from 'react';
-import { getUAEToday, getCleanJobNo } from '../utils';
+import { getUAEToday, getCleanJobNo, normalizeResourceName, resourceNamesMatch } from '../utils';
 import { Job, JobStatus, UserProfile, Personnel, Vehicle, UserRole, SystemSettings, BranchCode, getBranchDetails } from '../types';
 import { Plus, X, Box, User, Clock, AlertCircle, Info, Calendar, RefreshCw, ChevronLeft, ChevronRight, Activity, LayoutList, CalendarDays, Edit2, Truck, Users, ArrowRight, FileDown, Sliders, Calculator } from 'lucide-react';
 import jsPDF from 'jspdf';
@@ -57,7 +57,7 @@ export const WarehouseActivity: React.FC<WarehouseActivityProps> = ({
 
   // Safe filtering
   const teamLeaders = personnel ? personnel.filter(p => p.type && p.type.trim() === 'Team Leader') : [];
-  const availableCrew = personnel ? personnel.filter(p => p.type && p.type.trim() !== 'Team Leader') : [];
+  const availableCrew = personnel ? personnel.filter(p => (p.type || '').trim() !== 'Team Leader') : [];
 
   useEffect(() => {
       if (!isEditing && !showModal) {
@@ -146,15 +146,17 @@ export const WarehouseActivity: React.FC<WarehouseActivityProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     
+    const cleanVehicles = Array.from(new Set(newActivity.vehicles.map(normalizeResourceName).filter(Boolean)));
+    const cleanCrew = Array.from(new Set(newActivity.writer_crew.map(normalizeResourceName).filter(Boolean)));
     const payload = {
         shipper_name: newActivity.shipper_name,
         activity_name: newActivity.activity_name,
         job_date: newActivity.job_date,
         description: newActivity.description,
-        team_leader: newActivity.team_leader,
-        writer_crew: newActivity.writer_crew,
-        vehicles: newActivity.vehicles,
-        vehicle: newActivity.vehicles.join(', ')
+        team_leader: normalizeResourceName(newActivity.team_leader),
+        writer_crew: cleanCrew,
+        vehicles: cleanVehicles,
+        vehicle: cleanVehicles.join(', ')
     };
 
     if (isEditing && originalId) {
@@ -214,9 +216,9 @@ export const WarehouseActivity: React.FC<WarehouseActivityProps> = ({
         job_date: activity.job_date,
         activity_name: activity.activity_name || '',
         description: activity.description || '',
-        team_leader: activity.team_leader || '',
-        writer_crew: activity.writer_crew || [],
-        vehicles: activity.vehicles || []
+        team_leader: normalizeResourceName(activity.team_leader),
+        writer_crew: Array.from(new Set((activity.writer_crew || []).map(normalizeResourceName).filter(Boolean))),
+        vehicles: Array.from(new Set((activity.vehicles || []).map(normalizeResourceName).filter(Boolean)))
     });
     setIsEditing(true);
     setShowModal(true);
@@ -249,10 +251,11 @@ export const WarehouseActivity: React.FC<WarehouseActivityProps> = ({
   };
 
   const toggleCrew = (name: string) => {
+    const cleanName = normalizeResourceName(name);
     setNewActivity(prev => {
-        const exists = prev.writer_crew.includes(name);
-        if (exists) return { ...prev, writer_crew: prev.writer_crew.filter(c => c !== name) };
-        return { ...prev, writer_crew: [...prev.writer_crew, name] };
+        const exists = prev.writer_crew.some(c => resourceNamesMatch(c, cleanName));
+        if (exists) return { ...prev, writer_crew: prev.writer_crew.filter(c => !resourceNamesMatch(c, cleanName)) };
+        return { ...prev, writer_crew: [...prev.writer_crew, cleanName] };
     });
   };
 
@@ -591,12 +594,15 @@ export const WarehouseActivity: React.FC<WarehouseActivityProps> = ({
                     <div className="space-y-2">
                         <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">Crew</label>
                         <div className="grid grid-cols-2 gap-2 max-h-32 overflow-y-auto custom-scrollbar p-1">
-                            {availableCrew.map(c => (
-                                <label key={c.id} className={`flex items-center gap-2 px-3 py-2 rounded-lg border cursor-pointer ${newActivity.writer_crew.includes(c.name) ? 'bg-blue-50 border-blue-200' : 'bg-white border-slate-200'}`}>
-                                    <input type="checkbox" className="h-3.5 w-3.5" checked={newActivity.writer_crew.includes(c.name)} onChange={() => toggleCrew(c.name)} />
+                            {availableCrew.map(c => {
+                                const isAssigned = newActivity.writer_crew.some(n => resourceNamesMatch(n, c.name));
+                                return (
+                                <label key={c.id} className={`flex items-center gap-2 px-3 py-2 rounded-lg border cursor-pointer ${isAssigned ? 'bg-blue-50 border-blue-200' : 'bg-white border-slate-200'}`}>
+                                    <input type="checkbox" className="h-3.5 w-3.5" checked={isAssigned} onChange={() => toggleCrew(c.name)} />
                                     <span className="text-[10px] font-bold text-slate-700 truncate">{c.name}</span>
                                 </label>
-                            ))}
+                                );
+                            })}
                         </div>
                     </div>
                 </div>

@@ -254,26 +254,33 @@ export const UserManagement: React.FC<UserManagementProps> = ({
       console.error(e);
     }
 
-    // 1b. Scan archived deleted jobs
+    // 1b. Scan archived deleted jobs across all branches
     try {
-      const archived = safeLocalStorage.getItem('writer_deleted_jobs_archive');
-      if (archived) {
-        const parsed = JSON.parse(archived);
-        if (Array.isArray(parsed)) {
-          parsed.forEach(job => {
-            if (job && job.id && !activeIds.has(job.id)) {
-              if (!found.some(f => f.id === job.id)) {
-                found.push({ 
-                  ...job,
-                  shipper_name: job.shipper_name || 'Restored Job',
-                  job_date: job.job_date || 'N/A',
-                  source: 'Deleted Jobs Backup Archive' 
+      const allKeys = safeLocalStorage.getAllKeys();
+      allKeys.forEach(k => {
+        if (k === 'writer_deleted_jobs_archive' || k.startsWith('writer_deleted_jobs_archive_')) {
+          const archived = safeLocalStorage.getItem(k);
+          if (archived) {
+            try {
+              const parsed = JSON.parse(archived);
+              if (Array.isArray(parsed)) {
+                parsed.forEach(job => {
+                  if (job && job.id && !activeIds.has(job.id)) {
+                    if (!found.some(f => f.id === job.id)) {
+                      found.push({ 
+                        ...job,
+                        shipper_name: job.shipper_name || 'Restored Job',
+                        job_date: job.job_date || 'N/A',
+                        source: `Deleted Jobs Backup Archive (${k.replace('writer_deleted_jobs_archive_', '') || 'General'})` 
+                      });
+                    }
+                  }
                 });
               }
-            }
-          });
+            } catch (_) {}
+          }
         }
-      }
+      });
     } catch (e) {
       console.error(e);
     }

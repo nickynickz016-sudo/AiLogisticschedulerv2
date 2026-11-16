@@ -81,7 +81,11 @@ export async function fetchAllJobsFromDb(branch?: BranchCode): Promise<{ data: J
       .order('created_at', { ascending: false });
 
     if (branch) {
-      query = query.eq('branch', branch);
+      if (branch === 'UAE') {
+        query = query.or('branch.eq.UAE,branch.is.null');
+      } else {
+        query = query.eq('branch', branch);
+      }
     }
 
     const { data, error } = await query.range(from, from + PAGE_SIZE - 1);

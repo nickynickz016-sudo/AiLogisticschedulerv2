@@ -225,6 +225,8 @@ export interface ActivityLog {
   entity_id: string;
   entity_title?: string;
   details: string;
+  reason?: string;
+  affected_summary?: string;
   previous_data?: any;
   new_data?: any;
 }

@@ -1,8 +1,8 @@
 
 import React, { useState, useEffect } from 'react';
-import { getUAEToday, getCleanJobNo, getJobDayNumber, getJobDayLabel as getJobDayLabelFromUtils, safeLocalStorage, downloadExcelWorkbook } from '../utils';
+import { getUAEToday, getCleanJobNo, getJobDayNumber, getJobDayLabel as getJobDayLabelFromUtils, normalizeResourceName, normalizeResourceKey, resourceNamesMatch, safeLocalStorage, downloadExcelWorkbook } from '../utils';
 import { Job, JobStatus, LoadingType, UserProfile, Personnel, Vehicle, UserRole, ShipmentDetailsType, BranchCode, BRANCHES, Priority } from '../types';
-import { Plus, Search, Package, Clock, User, X, Calendar as CalendarIcon, CheckCircle2, Check, Truck, Settings2, Lock, Unlock, Trash2, Users, ChevronLeft, ChevronRight, Maximize, Minimize, Phone, Mail, Briefcase, FileText, AlertCircle, MapPin, RefreshCw, Edit2, Maximize2, Minimize2, Copy, Download, Building2, Filter, Loader2, Globe, Tag } from 'lucide-react';
+import { Plus, Search, Package, Clock, User, X, Calendar as CalendarIcon, CheckCircle2, Check, Truck, Settings2, Lock, Unlock, Trash2, Users, ChevronLeft, ChevronRight, Maximize, Minimize, Phone, Mail, Briefcase, FileText, AlertCircle, MapPin, RefreshCw, Edit2, Maximize2, Minimize2, Download, Building2, Filter, Loader2, Globe, Tag } from 'lucide-react';
 import { JobDetailModal } from './JobDetailModal';
 import * as XLSX from 'xlsx';
 import { supabase } from '../supabaseClient';
@@ -12,7 +12,7 @@ interface ScheduleViewProps {
   onAddJob: (job: Partial<Job>) => void;
   onEditJob: (job: Job, oldId?: string) => void;
   onDeleteJob: (jobId: string) => void;
-  onUpdateAllocation: (jobId: string, allocation: { team_leader: string, vehicles: string[], writer_crew: string[], truck_qty?: number }) => void;
+  onUpdateAllocation: (jobId: string, allocation: { team_leader: string, vehicles: string[], writer_crew: string[], truck_qty?: number }) => Promise<boolean | void> | void;
   onToggleLock: (jobId: string) => void;
   onUpdateJobConfirmation?: (jobId: string, isConfirmed: boolean) => void;
   currentUser: UserProfile;
@@ -44,7 +44,7 @@ const countryCodes = [
   { name: 'India', code: '+91', digits: 10 },
 ];
 
-// Helper to get local date string YYYY-MM-DD for branch
+// Helper to get today's or a wall-clock Date's YYYY-MM-DD string in the active branch hub timezone
 const getLocalDateString = (date: Date = new Date(), branch: BranchCode = 'UAE') => {
   const timeZone = branch === 'QATAR' ? 'Asia/Qatar' : branch === 'KSA' ? 'Asia/Riyadh' : 'Asia/Dubai';
   return new Intl.DateTimeFormat('en-CA', { 
@@ -54,6 +54,10 @@ const getLocalDateString = (date: Date = new Date(), branch: BranchCode = 'UAE')
     day: '2-digit' 
   }).format(date);
 };
+
+// Format an already-resolved calendar Date object as YYYY-MM-DD without shifting timezones
+const formatCalendarDate = (date: Date): string =>
+  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 
 export const ScheduleView: React.FC<ScheduleViewProps> = ({ 
   jobs, onAddJob, onEditJob, onDeleteJob, onUpdateAllocation, onToggleLock, onUpdateJobConfirmation, currentUser, personnel, vehicles, users, activeBranch = 'UAE', onSelectBranch, onOpenBranchModal
@@ -82,8 +86,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const [filter, setFilter] = useState('');
   const [viewMode, setViewMode] = useState<'calendar' | 'list' | 'month'>('list');
   const [currentDate, setCurrentDate] = useState(() => {
-    const uaeStr = getUAEToday();
-    const [y, m, d] = uaeStr.split('-').map(Number);
+    const hubTodayStr = getLocalDateString(new Date(), activeBranch);
+    const [y, m, d] = hubTodayStr.split('-').map(Number);
     return new Date(y, m - 1, d);
   });
   
@@ -99,7 +103,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const canManageSchedule = currentUser.role === UserRole.ADMIN || isOpsAdmin;
   const isOps106 = currentUser.employee_id === 'OPS-106';
 
-  const selectedDate = getLocalDateString(currentDate);
+  const selectedDate = formatCalendarDate(currentDate);
 
   const [editAllocation, setEditAllocation] = useState<{ team_leader: string, vehicles: string[], writer_crew: string[], truck_qty: number }>({
     team_leader: '',
@@ -107,6 +111,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     writer_crew: [],
     truck_qty: 1
   });
+  const [isSavingAllocation, setIsSavingAllocation] = useState(false);
 
   const today = getLocalDateString(undefined, activeBranch);
   
@@ -232,8 +237,6 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   }, [activeBranch, isEditingMode]);
   const [dayDates, setDayDates] = useState<string[]>([]);
   const [priorityFilter, setPriorityFilter] = useState<'ALL' | 'Standard' | 'VIP' | 'VVIP'>('ALL');
-  const [showCopyModal, setShowCopyModal] = useState<Job | null>(null);
-  const [copyDate, setCopyDate] = useState(getUAEToday());
   
   // Export State
   const [showExportModal, setShowExportModal] = useState(false);
@@ -643,40 +646,6 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
       setExportError(err?.message || 'An error occurred while generating the Excel report.');
       setIsExporting(false);
     }
-  };
-
-  const handleCopyJob = (e: React.MouseEvent, job: Job) => {
-    e.stopPropagation();
-    if (job.duration && job.duration > 1) {
-      const confirmed = window.confirm(
-        "Are you sure to copy this schedule, this is a multi day job copying this job will give same numbers of days again \ninstead of copying kindly edit the job info with Multi-day Schedule Planner"
-      );
-      if (!confirmed) {
-        return;
-      }
-    }
-    setShowCopyModal(job);
-    // Default to next day
-    const nextDay = new Date(job.job_date);
-    nextDay.setDate(nextDay.getDate() + 1);
-    setCopyDate(getLocalDateString(nextDay));
-  };
-
-  const confirmCopyJob = () => {
-    if (!showCopyModal) return;
-
-    const copiedJob: Partial<Job> = {
-      ...showCopyModal,
-      id: getCleanJobNo(showCopyModal.id), // Ensure we use the clean base ID to start a fresh schedule
-      job_date: copyDate,
-      status: JobStatus.PENDING_ADD, // Reset status for new schedule
-      is_locked: false, // Reset lock
-      created_at: Date.now(),
-      // Keep other details like shipper, location, etc.
-    };
-
-    onAddJob(copiedJob);
-    setShowCopyModal(null);
   };
 
   // Sync newJob date with currently selected view date when modal opens (only for new jobs)
@@ -1265,13 +1234,17 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     e.stopPropagation();
     if (!canManageSchedule) return;
     setShowAllocationModal(job);
-    const initialTrucks = (job.vehicles || []).filter(v => !/bus/i.test(v)).length;
+    const normVehicles = Array.from(new Set((job.vehicles || []).map(v => normalizeResourceName(v)).filter(Boolean)));
+    const normCrew = Array.from(new Set((job.writer_crew || []).map(c => normalizeResourceName(c)).filter(Boolean)));
+    const normTL = normalizeResourceName(job.team_leader);
+    const initialTrucks = normVehicles.filter(v => !/bus/i.test(v)).length;
     setEditAllocation({ 
-      team_leader: job.team_leader || '', 
-      vehicles: job.vehicles || [],
-      writer_crew: job.writer_crew || [],
+      team_leader: normTL, 
+      vehicles: normVehicles,
+      writer_crew: normCrew,
       truck_qty: job.truck_qty !== undefined && job.truck_qty !== null ? job.truck_qty : Math.max(1, initialTrucks || 1)
     });
+    setIsSavingAllocation(false);
     setExpandedSection(null);
     setSearchTerm('');
   };
@@ -1286,29 +1259,41 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     onDeleteJob(jobId);
   };
 
-  const handleUpdateAllocation = (e: React.FormEvent) => {
+  const handleUpdateAllocation = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (showAllocationModal) {
-      onUpdateAllocation(showAllocationModal.id, editAllocation);
-      setShowAllocationModal(null);
+    if (!showAllocationModal || isSavingAllocation) return;
+    setIsSavingAllocation(true);
+    try {
+      const result = await onUpdateAllocation(showAllocationModal.id, editAllocation);
+      if (result !== false) {
+        setShowAllocationModal(null);
+      }
+    } finally {
+      setIsSavingAllocation(false);
     }
   };
 
   const toggleCrewMember = (name: string) => {
+    const cleanName = normalizeResourceName(name);
+    if (!cleanName) return;
     setEditAllocation(prev => {
-      const exists = prev.writer_crew.includes(name);
+      const exists = prev.writer_crew.some(n => resourceNamesMatch(n, cleanName));
       if (exists) {
-        return { ...prev, writer_crew: prev.writer_crew.filter(n => n !== name) };
+        return { ...prev, writer_crew: prev.writer_crew.filter(n => !resourceNamesMatch(n, cleanName)) };
       } else {
-        return { ...prev, writer_crew: [...prev.writer_crew, name] };
+        return { ...prev, writer_crew: [...prev.writer_crew, cleanName] };
       }
     });
   };
 
   const toggleVehicle = (name: string) => {
+    const cleanName = normalizeResourceName(name);
+    if (!cleanName) return;
     setEditAllocation(prev => {
-      const exists = prev.vehicles.includes(name);
-      const updatedVehicles = exists ? prev.vehicles.filter(v => v !== name) : [...prev.vehicles, name];
+      const exists = prev.vehicles.some(v => resourceNamesMatch(v, cleanName));
+      const updatedVehicles = exists
+        ? prev.vehicles.filter(v => !resourceNamesMatch(v, cleanName))
+        : [...prev.vehicles, cleanName];
       const truckCount = updatedVehicles.filter(v => !/bus/i.test(v)).length;
       return { 
         ...prev, 
@@ -1389,6 +1374,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 
     const jobsForMonth = jobs.filter(job => {
         if (job.is_warehouse_activity || job.is_import_clearance || job.is_transporter) return false;
+        if (job.status === JobStatus.REJECTED) return false;
         // Apply filter to month view as well if active
         if (filter && !job.id.toLowerCase().includes(filter.toLowerCase()) && !job.shipper_name.toLowerCase().includes(filter.toLowerCase())) return false;
         
@@ -1402,7 +1388,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
         setViewMode('list');
     };
 
-    const localTodayStr = getUAEToday();
+    const localTodayStr = getLocalDateString(new Date(), activeBranch);
 
     return (
       <div className="flex flex-col">
@@ -1512,17 +1498,27 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     );
   };
 
-  // Filter lists based on search term
-  const teamLeaders = personnel.filter(p => (p.type && p.type.trim() === 'Team Leader') && p.name.toLowerCase().includes(searchTerm.toLowerCase()));
-  const allCrew = personnel.filter(p => (p.type && p.type.trim() !== 'Team Leader') && p.name.toLowerCase().includes(searchTerm.toLowerCase()));
+  // Filter lists based on search term (include untyped personnel in crew pool so none are hidden)
+  const teamLeaders = personnel.filter(p => (p.type || '').trim() === 'Team Leader' && p.name.toLowerCase().includes(searchTerm.toLowerCase()));
+  const allCrew = personnel.filter(p => (p.type || '').trim() !== 'Team Leader' && p.name.toLowerCase().includes(searchTerm.toLowerCase()));
 
-  // Identify crew members assigned to this job but NOT present in the personnel resource list
-  const registeredPersonnelNames = new Set(personnel.map(p => p.name));
-  const ghostCrewNames = editAllocation.writer_crew.filter(name => !registeredPersonnelNames.has(name));
+  // Use normalized keys (ignoring extra spaces/newlines/case) so formatting diffs never hide or ghost valid crew/fleet
+  const registeredPersonnelKeys = new Set(personnel.map(p => normalizeResourceKey(p.name)).filter(Boolean));
+  const ghostCrewNames = editAllocation.writer_crew.filter(name => {
+    const key = normalizeResourceKey(name);
+    return key && !registeredPersonnelKeys.has(key);
+  });
+  const isGhostTeamLeader = Boolean(
+    editAllocation.team_leader &&
+    !personnel.some(p => (p.type || '').trim() === 'Team Leader' && resourceNamesMatch(p.name, editAllocation.team_leader))
+  );
 
   // Identify vehicles assigned to this job but NOT present in the vehicles resource list
-  const registeredVehicleNames = new Set(vehicles.map(v => v.name));
-  const ghostVehicleNames = editAllocation.vehicles.filter(name => name && !registeredVehicleNames.has(name));
+  const registeredVehicleKeys = new Set(vehicles.map(v => normalizeResourceKey(v.name)).filter(Boolean));
+  const ghostVehicleNames = editAllocation.vehicles.filter(name => {
+    const key = normalizeResourceKey(name);
+    return key && !registeredVehicleKeys.has(key);
+  });
 
   return (
     <div className="space-y-6 animate-in slide-in-from-bottom-2 duration-500">
@@ -1579,7 +1575,14 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 
           <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-4">
              <div className="flex gap-2 bg-slate-50 p-1.5 rounded-xl border border-slate-100">
-                 <button onClick={() => setCurrentDate(new Date())} className="flex-1 sm:flex-none px-4 py-2 bg-white border border-slate-200 rounded-lg text-[10px] font-black uppercase tracking-widest text-slate-700 hover:bg-slate-50 transition-all shadow-sm">
+                 <button
+                   onClick={() => {
+                     const hubTodayStr = getLocalDateString(new Date(), activeBranch);
+                     const [ty, tm, td] = hubTodayStr.split('-').map(Number);
+                     setCurrentDate(new Date(ty, tm - 1, td));
+                   }}
+                   className="flex-1 sm:flex-none px-4 py-2 bg-white border border-slate-200 rounded-lg text-[10px] font-black uppercase tracking-widest text-slate-700 hover:bg-slate-50 transition-all shadow-sm"
+                 >
                     Today
                   </button>
                  <div className="flex items-center gap-1">
@@ -1828,13 +1831,6 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                                           </button>
                                         )}
                                         <button 
-                                          onClick={(e) => handleCopyJob(e, job)}
-                                          className="p-1.5 hover:bg-emerald-50 rounded-lg text-slate-400 hover:text-emerald-600 transition-all"
-                                          title="Copy to Next Schedule"
-                                        >
-                                          <Copy className="w-4 h-4" />
-                                        </button>
-                                        <button 
                                           onClick={(e) => handleDeleteJobClick(job.id, e)} 
                                           className="p-1.5 hover:bg-rose-50 rounded-lg text-slate-300 hover:text-rose-500 transition-all opacity-100 lg:opacity-0 lg:group-hover/job:opacity-100"
                                         >
@@ -1909,7 +1905,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                                                   const dayJob = jobs.find(j => j.id === d.id);
                                                   if (dayJob) {
                                                     setSelectedJob(dayJob);
-                                                    setCurrentDate(new Date(dayJob.job_date));
+                                                    const [dy, dm, dd] = dayJob.job_date.split('-').map(Number);
+                                                    setCurrentDate(new Date(dy, dm - 1, dd));
                                                   }
                                                 }}
                                               >
@@ -2165,13 +2162,6 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                                     </button>
                                  )}
                                  <button 
-                                    onClick={(e) => handleCopyJob(e, job)}
-                                    className="p-2 bg-slate-100 hover:bg-emerald-50 text-slate-400 hover:text-emerald-600 rounded-xl transition-all shadow-sm"
-                                    title="Copy to Next Schedule"
-                                 >
-                                    <Copy className="w-4 h-4" />
-                                 </button>
-                                 <button 
                                    onClick={(e) => handleDeleteJobClick(job.id, e)}
                                    disabled={job.is_locked && !canManageSchedule}
                                    className={`p-2 rounded-xl transition-all ${job.is_locked && !canManageSchedule ? 'opacity-20 cursor-not-allowed' : 'bg-rose-50 text-rose-300 hover:text-rose-600 hover:bg-rose-100'}`}
@@ -2343,38 +2333,6 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
         </div>
       )}
 
-      {/* Copy Job Modal */}
-      {showCopyModal && (
-        <div className="fixed inset-0 z-[120] flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-sm overflow-y-auto animate-in fade-in duration-200">
-           <div className="bg-white rounded-2xl sm:rounded-3xl w-full max-w-sm shadow-2xl overflow-hidden p-5 sm:p-6 space-y-6 my-auto">
-              <div className="text-center">
-                 <div className="w-12 h-12 bg-emerald-100 rounded-full flex items-center justify-center mx-auto mb-4">
-                    <Copy className="w-6 h-6 text-emerald-600" />
-                 </div>
-                 <h3 className="text-lg font-bold text-slate-800">Copy Job to Next Schedule</h3>
-                 <p className="text-sm text-slate-500 mt-2">
-                    Select the date to copy <strong>{showCopyModal.shipper_name}</strong> to.
-                 </p>
-              </div>
-              
-              <div className="space-y-2">
-                 <label className="text-[10px] font-bold uppercase text-slate-400 tracking-widest ml-1">Target Date</label>
-                 <input 
-                    type="date" 
-                    value={copyDate} 
-                    onChange={(e) => setCopyDate(e.target.value)}
-                    className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:ring-1 focus:ring-blue-500 font-bold text-slate-700"
-                 />
-              </div>
-
-              <div className="flex gap-3">
-                 <button onClick={() => setShowCopyModal(null)} className="flex-1 py-3 text-slate-400 font-bold text-xs uppercase tracking-widest hover:bg-slate-50 rounded-xl transition-all">Cancel</button>
-                 <button onClick={confirmCopyJob} className="flex-1 py-3 bg-emerald-600 text-white font-bold text-xs uppercase tracking-widest rounded-xl hover:bg-emerald-700 shadow-lg shadow-emerald-200 transition-all">Confirm Copy</button>
-              </div>
-           </div>
-        </div>
-      )}
-
       {/* Allocation Edit Modal */}
       {showAllocationModal && (
         <div className="fixed inset-0 z-[110] flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-sm overflow-y-auto">
@@ -2425,14 +2383,16 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                         </div>
                     </div>
                     <div className={`p-2 overflow-y-auto custom-scrollbar grid grid-cols-1 gap-2 ${expandedSection === 'leader' ? 'flex-1' : 'max-h-32'}`}>
-                       {teamLeaders.length === 0 && <p className="text-xs text-slate-400 p-4 text-center">No Team Leaders available.</p>}
-                       {teamLeaders.map(tl => (
+                       {teamLeaders.length === 0 && !isGhostTeamLeader && <p className="text-xs text-slate-400 p-4 text-center">No Team Leaders available.</p>}
+                       {teamLeaders.map(tl => {
+                         const isSelected = resourceNamesMatch(editAllocation.team_leader, tl.name);
+                         return (
                            <button
                              key={tl.id}
                              type="button"
-                             onClick={() => setEditAllocation({...editAllocation, team_leader: tl.name})}
+                             onClick={() => setEditAllocation({...editAllocation, team_leader: normalizeResourceName(tl.name)})}
                              className={`px-4 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center ${
-                               editAllocation.team_leader === tl.name
+                               isSelected
                                  ? 'bg-blue-600 border-blue-600 text-white shadow-md'
                                  : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300 hover:bg-slate-50'
                              }`}
@@ -2441,14 +2401,31 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                                 <span className="truncate pr-2 text-sm">{tl.name}</span>
                                 <div className="flex items-center gap-1.5 mt-0.5">
                                   <div className={`w-1.5 h-1.5 rounded-full ${tl.status === 'Available' ? 'bg-emerald-500' : 'bg-rose-500'}`}></div>
-                                  <span className={`text-[9px] uppercase tracking-tighter ${editAllocation.team_leader === tl.name ? 'text-blue-200' : 'text-slate-400'}`}>
+                                  <span className={`text-[9px] uppercase tracking-tighter ${isSelected ? 'text-blue-200' : 'text-slate-400'}`}>
                                     {tl.status}
                                   </span>
                                 </div>
                              </div>
-                             {editAllocation.team_leader === tl.name && <CheckCircle2 className="w-5 h-5 shrink-0" />}
+                             {isSelected && <CheckCircle2 className="w-5 h-5 shrink-0" />}
                            </button>
-                       ))}
+                         );
+                       })}
+                       {isGhostTeamLeader && (
+                         <button
+                           type="button"
+                           onClick={() => setEditAllocation({...editAllocation, team_leader: ''})}
+                           className="px-4 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center bg-amber-600 border-amber-600 text-white shadow-md hover:bg-amber-700"
+                           title="This Team Leader is currently assigned to this job but is not in the active Team Leaders pool. Click to clear."
+                         >
+                           <div className="flex flex-col min-w-0">
+                              <span className="truncate pr-2 text-sm">{editAllocation.team_leader}</span>
+                              <span className="text-[9px] uppercase tracking-tighter text-amber-100">
+                                Currently Assigned • Legacy / Removed from Pool (Click to Clear)
+                              </span>
+                           </div>
+                           <CheckCircle2 className="w-5 h-5 shrink-0" />
+                         </button>
+                       )}
                     </div>
                  </div>
 
@@ -2483,45 +2460,48 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                     </div>
                     <div className={`p-2 overflow-y-auto custom-scrollbar grid grid-cols-2 gap-2 ${expandedSection === 'crew' ? 'flex-1 auto-rows-min' : 'max-h-48'}`}>
                       {allCrew.length === 0 && ghostCrewNames.length === 0 && <p className="text-xs text-slate-400 p-4 col-span-2 text-center">No crew found.</p>}
-                      {allCrew.map(crew => (
-                        <button
-                          key={crew.id}
-                          type="button"
-                          onClick={() => toggleCrewMember(crew.name)}
-                          className={`px-3 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center group relative ${
-                            editAllocation.writer_crew.includes(crew.name)
-                              ? 'bg-blue-600 border-blue-600 text-white shadow-md'
-                              : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300 hover:bg-slate-50'
-                          }`}
-                        >
-                          <div className="flex flex-col min-w-0">
-                             <span className="truncate pr-2">{crew.name}</span>
-                             <div className="flex items-center gap-1.5 mt-0.5">
-                               <div className={`w-1.5 h-1.5 rounded-full ${crew.status === 'Available' ? 'bg-emerald-500' : 'bg-rose-500'}`}></div>
-                               <span className={`text-[8px] uppercase tracking-tighter truncate ${editAllocation.writer_crew.includes(crew.name) ? 'text-blue-100' : 'text-slate-400'}`}>
-                                 {crew.status}
-                               </span>
-                             </div>
-                          </div>
-                          {editAllocation.writer_crew.includes(crew.name) && <CheckCircle2 className="w-4 h-4 shrink-0" />}
-                        </button>
-                      ))}
+                      {allCrew.map(crew => {
+                        const isSelected = editAllocation.writer_crew.some(n => resourceNamesMatch(n, crew.name));
+                        return (
+                          <button
+                            key={crew.id}
+                            type="button"
+                            onClick={() => toggleCrewMember(crew.name)}
+                            className={`px-3 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center group relative ${
+                              isSelected
+                                ? 'bg-blue-600 border-blue-600 text-white shadow-md'
+                                : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300 hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex flex-col min-w-0">
+                               <span className="truncate pr-2">{crew.name}</span>
+                               <div className="flex items-center gap-1.5 mt-0.5">
+                                 <div className={`w-1.5 h-1.5 rounded-full ${crew.status === 'Available' ? 'bg-emerald-500' : 'bg-rose-500'}`}></div>
+                                 <span className={`text-[8px] uppercase tracking-tighter truncate ${isSelected ? 'text-blue-100' : 'text-slate-400'}`}>
+                                   {crew.status}
+                                 </span>
+                               </div>
+                            </div>
+                            {isSelected && <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                          </button>
+                        );
+                      })}
                       
-                      {/* Render ghost crew members (assigned names that are not in the personnel table) */}
+                      {/* Render legacy/removed crew members (assigned names not found in the active personnel table) */}
                       {ghostCrewNames.filter(name => name.toLowerCase().includes(searchTerm.toLowerCase())).map(ghostName => (
                         <button
                           key={`ghost-${ghostName}`}
                           type="button"
                           onClick={() => toggleCrewMember(ghostName)}
-                          className="px-3 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center group relative bg-amber-600 border-amber-600 text-white shadow-md hover:bg-amber-700 hover:border-amber-700 animate-pulse-subtle"
-                          title="This crew member is currently assigned to this job, but is not registered in the general Fleet & Crew database."
+                          className="px-3 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center group relative bg-amber-600 border-amber-600 text-white shadow-md hover:bg-amber-700 hover:border-amber-700"
+                          title="This crew member is assigned to this job, but is currently not in the active Fleet & Crew pool (e.g., deleted or renamed). Click only if you want to unassign them."
                         >
                           <div className="flex flex-col min-w-0">
                              <span className="truncate pr-2">{ghostName}</span>
                              <div className="flex items-center gap-1.5 mt-0.5">
                                <div className="w-1.5 h-1.5 rounded-full bg-amber-300"></div>
                                <span className="text-[8px] uppercase tracking-tighter truncate text-amber-100">
-                                 Not in Resource Pool (Click to Remove)
+                                 Legacy / Removed from Pool (Click to Unassign)
                                </span>
                              </div>
                           </div>
@@ -2563,38 +2543,41 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                       </div>
 
                         <div className="grid grid-cols-2 gap-2 max-h-48 overflow-y-auto custom-scrollbar p-1">
-                          {vehicles.map(v => (
-                            <button
-                              key={v.id}
-                              type="button"
-                              onClick={() => toggleVehicle(v.name)}
-                              className={`px-4 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center ${
-                                editAllocation.vehicles.includes(v.name)
-                                  ? 'bg-blue-600 border-blue-600 text-white shadow-md'
-                                  : 'bg-slate-50 border-slate-200 text-slate-600 hover:border-slate-300'
-                              }`}
-                            >
-                              <div className="flex flex-col">
-                                 <span className="truncate pr-2">{v.name}</span>
-                                 <span className={`text-[8px] uppercase tracking-tighter ${editAllocation.vehicles.includes(v.name) ? 'text-blue-100' : 'text-slate-400'}`}>{v.plate}</span>
-                              </div>
-                              {editAllocation.vehicles.includes(v.name) && <CheckCircle2 className="w-4 h-4 shrink-0" />}
-                            </button>
-                          ))}
+                          {vehicles.map(v => {
+                            const isSelected = editAllocation.vehicles.some(vn => resourceNamesMatch(vn, v.name));
+                            return (
+                              <button
+                                key={v.id}
+                                type="button"
+                                onClick={() => toggleVehicle(v.name)}
+                                className={`px-4 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center ${
+                                  isSelected
+                                    ? 'bg-blue-600 border-blue-600 text-white shadow-md'
+                                    : 'bg-slate-50 border-slate-200 text-slate-600 hover:border-slate-300'
+                                }`}
+                              >
+                                <div className="flex flex-col">
+                                   <span className="truncate pr-2">{v.name}</span>
+                                   <span className={`text-[8px] uppercase tracking-tighter ${isSelected ? 'text-blue-100' : 'text-slate-400'}`}>{v.plate}</span>
+                                </div>
+                                {isSelected && <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                              </button>
+                            );
+                          })}
 
-                          {/* Render ghost vehicles (assigned vehicles that are not in the vehicles table) */}
+                          {/* Render legacy/removed vehicles (assigned vehicles not found in the active vehicles table) */}
                           {ghostVehicleNames.map(ghostName => (
                             <button
                               key={`ghost-vehicle-${ghostName}`}
                               type="button"
                               onClick={() => toggleVehicle(ghostName)}
-                              className="px-4 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center bg-amber-600 border-amber-600 text-white shadow-md hover:bg-amber-700 hover:border-amber-700 animate-pulse-subtle animate-duration-1000"
-                              title="This vehicle is currently assigned to this job, but is not registered in the general fleet database."
+                              className="px-4 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center bg-amber-600 border-amber-600 text-white shadow-md hover:bg-amber-700 hover:border-amber-700"
+                              title="This vehicle is assigned to this job, but is currently not in the active Fleet database. Click only if you want to unassign it."
                             >
                               <div className="flex flex-col min-w-0">
                                  <span className="truncate pr-2">{ghostName}</span>
                                  <span className="text-[8px] uppercase tracking-tighter text-amber-100">
-                                   Not in Resource Pool (Click to Remove)
+                                   Legacy / Removed from Pool (Click to Unassign)
                                  </span>
                               </div>
                               <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -2605,8 +2588,11 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                  )}
                  
                  <div className="pt-6 flex gap-4 shrink-0 mt-auto">
-                   <button type="button" onClick={() => setShowAllocationModal(null)} className="flex-1 py-4 font-bold text-slate-400 hover:text-slate-600 text-[11px] uppercase tracking-widest">Discard</button>
-                   <button type="submit" className="flex-1 py-4 font-bold bg-blue-600 text-white rounded-xl shadow-lg shadow-blue-200 hover:bg-blue-700 transition-all text-[11px] uppercase tracking-widest">Finalize Allocation</button>
+                   <button type="button" disabled={isSavingAllocation} onClick={() => setShowAllocationModal(null)} className="flex-1 py-4 font-bold text-slate-400 hover:text-slate-600 text-[11px] uppercase tracking-widest disabled:opacity-50">Discard</button>
+                   <button type="submit" disabled={isSavingAllocation} className="flex-1 py-4 font-bold bg-blue-600 text-white rounded-xl shadow-lg shadow-blue-200 hover:bg-blue-700 transition-all text-[11px] uppercase tracking-widest disabled:opacity-60 flex items-center justify-center gap-2">
+                     {isSavingAllocation && <Loader2 className="w-4 h-4 animate-spin" />}
+                     {isSavingAllocation ? 'Saving...' : 'Finalize Allocation'}
+                   </button>
                  </div>
               </form>
            </div>
@@ -2685,6 +2671,14 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                         );
                       })}
                     </div>
+                    {isEditingMode && (newJob.branch || activeBranch) !== activeBranch && (
+                      <div className="mt-2 p-2.5 bg-amber-50 border border-amber-200 rounded-xl flex items-center gap-2 text-xs font-bold text-amber-800">
+                        <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                        <span>
+                          Changing branch will move this job to the {newJob.branch} Hub and remove it from the {activeBranch} schedule view.
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   <div className="space-y-1.5">

@@ -3,6 +3,7 @@ import React, { useState } from 'react';
 import SignatureCanvas from 'react-signature-canvas';
 import { Job, JobStatus, Personnel, Vehicle, UserProfile, UserRole, SystemSettings, WarehouseChecklist, NightPatrollingChecklist, SafetyMonitoringChecklist, SurpriseVisitChecklist, DailyMonitoringChecklist } from '../types';
 import { Check, X, User, AlertTriangle, Truck, Users, Layout, CheckCircle2, Calendar, AlertCircle, Maximize2, Minimize2, Search, FileText, Box, FileCheck, ShieldAlert, ShieldCheck, Flame, Activity, Clock8, ClipboardCheck } from 'lucide-react';
+import { normalizeResourceName, resourceNamesMatch } from '../utils';
 
 interface ApprovalQueueProps {
   jobs: Job[];
@@ -87,7 +88,7 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
 
   // Filtered lists based on search
   const teamLeaders = personnel.filter(p => (p.type && p.type.trim() === 'Team Leader') && p.name.toLowerCase().includes(searchTerm.toLowerCase()));
-  const allCrew = personnel.filter(p => (p.type && p.type.trim() !== 'Team Leader') && p.name.toLowerCase().includes(searchTerm.toLowerCase()));
+  const allCrew = personnel.filter(p => (p.type || '').trim() !== 'Team Leader' && p.name.toLowerCase().includes(searchTerm.toLowerCase()));
   const allVehicles = vehicles; 
 
   const startApproval = (job: Job) => {
@@ -97,11 +98,13 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
       setAllocatingJobId(job.id);
       setExpandedSection(null);
       setSearchTerm('');
-      const initialTrucks = (job.vehicles || []).filter(v => !/bus/i.test(v)).length;
+      const normVehicles = Array.from(new Set((job.vehicles || []).map(normalizeResourceName).filter(Boolean)));
+      const normCrew = Array.from(new Set((job.writer_crew || []).map(normalizeResourceName).filter(Boolean)));
+      const initialTrucks = normVehicles.filter(v => !/bus/i.test(v)).length;
       setAllocation({
-        team_leader: job.team_leader || '',
-        vehicles: job.vehicles || [],
-        writer_crew: job.writer_crew || [],
+        team_leader: normalizeResourceName(job.team_leader),
+        vehicles: normVehicles,
+        writer_crew: normCrew,
         truck_qty: job.truck_qty !== undefined ? job.truck_qty : Math.max(1, initialTrucks || 1)
       });
     }
@@ -165,9 +168,12 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
   };
 
   const toggleVehicle = (name: string) => {
+    const cleanName = normalizeResourceName(name);
     setAllocation(prev => {
-      const exists = prev.vehicles.includes(name);
-      const updatedVehicles = exists ? prev.vehicles.filter(v => v !== name) : [...prev.vehicles, name];
+      const exists = prev.vehicles.some(v => resourceNamesMatch(v, cleanName));
+      const updatedVehicles = exists
+        ? prev.vehicles.filter(v => !resourceNamesMatch(v, cleanName))
+        : [...prev.vehicles, cleanName];
       const truckCount = updatedVehicles.filter(v => !/bus/i.test(v)).length;
       return { 
         ...prev, 
@@ -178,12 +184,13 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
   };
 
   const toggleCrewMember = (name: string) => {
+    const cleanName = normalizeResourceName(name);
     setAllocation(prev => {
-      const exists = prev.writer_crew.includes(name);
+      const exists = prev.writer_crew.some(n => resourceNamesMatch(n, cleanName));
       if (exists) {
-        return { ...prev, writer_crew: prev.writer_crew.filter(n => n !== name) };
+        return { ...prev, writer_crew: prev.writer_crew.filter(n => !resourceNamesMatch(n, cleanName)) };
       } else {
-        return { ...prev, writer_crew: [...prev.writer_crew, name] };
+        return { ...prev, writer_crew: [...prev.writer_crew, cleanName] };
       }
     });
   };
@@ -403,12 +410,14 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
                     </div>
                     <div className={`p-2 overflow-y-auto custom-scrollbar grid grid-cols-1 gap-2 ${expandedSection === 'leader' ? 'flex-1' : 'max-h-32'}`}>
                        {teamLeaders.length === 0 && <p className="text-xs text-slate-400 p-4 text-center">No Team Leaders available.</p>}
-                       {teamLeaders.map(tl => (
+                       {teamLeaders.map(tl => {
+                           const isSelected = resourceNamesMatch(allocation.team_leader, tl.name);
+                           return (
                            <button
                              key={tl.id}
-                             onClick={() => setAllocation({...allocation, team_leader: tl.name})}
+                             onClick={() => setAllocation({...allocation, team_leader: normalizeResourceName(tl.name)})}
                              className={`px-4 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center ${
-                               allocation.team_leader === tl.name
+                               isSelected
                                  ? 'bg-blue-600 border-blue-600 text-white shadow-md'
                                  : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300 hover:bg-slate-50'
                              }`}
@@ -417,14 +426,15 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
                                 <span className="truncate pr-2 text-sm">{tl.name}</span>
                                 <div className="flex items-center gap-1.5 mt-0.5">
                                   <div className={`w-1.5 h-1.5 rounded-full ${tl.status === 'Available' ? 'bg-emerald-500' : 'bg-rose-500'}`}></div>
-                                  <span className={`text-[9px] uppercase tracking-tighter ${allocation.team_leader === tl.name ? 'text-blue-200' : 'text-slate-400'}`}>
+                                  <span className={`text-[9px] uppercase tracking-tighter ${isSelected ? 'text-blue-200' : 'text-slate-400'}`}>
                                     {tl.status}
                                   </span>
                                 </div>
                              </div>
-                             {allocation.team_leader === tl.name && <CheckCircle2 className="w-5 h-5 shrink-0" />}
+                             {isSelected && <CheckCircle2 className="w-5 h-5 shrink-0" />}
                            </button>
-                       ))}
+                           );
+                       })}
                     </div>
                  </div>
 
@@ -458,13 +468,15 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
                     </div>
                     <div className={`p-2 overflow-y-auto custom-scrollbar grid grid-cols-2 gap-2 ${expandedSection === 'crew' ? 'flex-1 auto-rows-min' : 'max-h-48'}`}>
                       {allCrew.length === 0 && <p className="text-xs text-slate-400 p-4 col-span-2 text-center">No crew found.</p>}
-                      {allCrew.map(crew => (
+                      {allCrew.map(crew => {
+                        const isAssigned = allocation.writer_crew.some(n => resourceNamesMatch(n, crew.name));
+                        return (
                         <button
                           key={crew.id}
                           type="button"
                           onClick={() => toggleCrewMember(crew.name)}
                           className={`px-3 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center group relative ${
-                            allocation.writer_crew.includes(crew.name)
+                            isAssigned
                               ? 'bg-blue-600 border-blue-600 text-white shadow-md'
                               : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300 hover:bg-slate-50'
                           }`}
@@ -473,14 +485,15 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
                              <span className="truncate pr-2">{crew.name}</span>
                              <div className="flex items-center gap-1.5 mt-0.5">
                                <div className={`w-1.5 h-1.5 rounded-full ${crew.status === 'Available' ? 'bg-emerald-500' : 'bg-rose-500'}`}></div>
-                               <span className={`text-[8px] uppercase tracking-tighter truncate ${allocation.writer_crew.includes(crew.name) ? 'text-blue-100' : 'text-slate-400'}`}>
+                               <span className={`text-[8px] uppercase tracking-tighter truncate ${isAssigned ? 'text-blue-100' : 'text-slate-400'}`}>
                                  {crew.status}
                                </span>
                              </div>
                           </div>
-                          {allocation.writer_crew.includes(crew.name) && <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                          {isAssigned && <CheckCircle2 className="w-4 h-4 shrink-0" />}
                         </button>
-                      ))}
+                        );
+                      })}
                     </div>
                  </div>
 
@@ -513,13 +526,15 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
                           </div>
                         </div>
                       <div className="grid grid-cols-2 gap-2 max-h-48 overflow-y-auto custom-scrollbar p-1">
-                          {allVehicles.map(v => (
+                          {allVehicles.map(v => {
+                            const isAssigned = allocation.vehicles.some(x => resourceNamesMatch(x, v.name));
+                            return (
                             <button
                               key={v.id}
                               type="button"
                               onClick={() => toggleVehicle(v.name)}
                               className={`px-4 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center ${
-                                allocation.vehicles.includes(v.name)
+                                isAssigned
                                   ? 'bg-blue-600 border-blue-600 text-white shadow-md'
                                   : 'bg-slate-50 border-slate-200 text-slate-600 hover:border-slate-300'
                               }`}
@@ -528,12 +543,13 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
                                  <span className="truncate pr-2">{v.name}</span>
                                  <div className="flex items-center gap-1.5 mt-0.5">
                                    <div className={`w-1.5 h-1.5 rounded-full ${v.status === 'Available' ? 'bg-emerald-500' : 'bg-rose-500'}`}></div>
-                                   <span className={`text-[8px] uppercase tracking-tighter ${allocation.vehicles.includes(v.name) ? 'text-blue-100' : 'text-slate-400'}`}>{v.plate}</span>
+                                   <span className={`text-[8px] uppercase tracking-tighter ${isAssigned ? 'text-blue-100' : 'text-slate-400'}`}>{v.plate}</span>
                                  </div>
                               </div>
-                              {allocation.vehicles.includes(v.name) && <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                              {isAssigned && <CheckCircle2 className="w-4 h-4 shrink-0" />}
                             </button>
-                          ))}
+                            );
+                          })}
                           {allVehicles.length === 0 && <p className="text-xs text-slate-400 p-2 col-span-2 text-center">No vehicles available.</p>}
                         </div>
                      </div>
