@@ -109,6 +109,34 @@ export const Inventory: React.FC<InventoryProps> = ({
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
   });
 
+  // Third-Party Vendor Labour Report State
+  const [showLabourReportModal, setShowLabourReportModal] = useState(false);
+  const [selectedLabourVendor, setSelectedLabourVendor] = useState<string>('ALL');
+  const [labourModalLoading, setLabourModalLoading] = useState(false);
+  const [labourRawSources, setLabourRawSources] = useState<{
+    sheets: any[];
+    knownJobs: Job[];
+    importSheets: any[];
+  } | null>(null);
+
+  const availableLabourVendors = React.useMemo(() => {
+    const vendorMap = new Map<string, string>();
+    items
+      .filter(i => i.is_outsource && i.vendor_name && i.vendor_name.trim() !== '')
+      .forEach(i => {
+        const name = i.vendor_name!.trim();
+        const key = name.toLowerCase();
+        if (!vendorMap.has(key)) vendorMap.set(key, name);
+      });
+    vendors.forEach(v => {
+      const name = (v || '').trim();
+      if (!name) return;
+      const key = name.toLowerCase();
+      if (!vendorMap.has(key)) vendorMap.set(key, name);
+    });
+    return Array.from(vendorMap.values()).sort((a, b) => a.localeCompare(b));
+  }, [items, vendors]);
+
   const formatMonthLabel = (ymString: string) => {
     if (!ymString || !ymString.includes('-')) return '';
     const [y, m] = ymString.split('-').map(Number);
@@ -1126,106 +1154,442 @@ export const Inventory: React.FC<InventoryProps> = ({
     }
   };
 
-  const handleExportOutsourceExcel = async () => {
-    if (items.length === 0) {
-        setNotification({ message: "No inventory items found to export.", type: 'error' });
-        return;
+  const sanitizeExcelSheetName = (rawName: string, usedNames: Set<string>): string => {
+    const cleaned = (rawName || 'Vendor')
+      .replace(/[\\/?*[\]:]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || 'Vendor';
+    let candidate = cleaned.slice(0, 31);
+    let suffix = 2;
+    while (usedNames.has(candidate.toLowerCase())) {
+      const tag = ` (${suffix})`;
+      candidate = `${cleaned.slice(0, Math.max(1, 31 - tag.length))}${tag}`;
+      suffix += 1;
     }
+    usedNames.add(candidate.toLowerCase());
+    return candidate;
+  };
+
+  const fetchLabourReportSources = async () => {
+    const sheetQueryBase = supabase.from('job_cost_sheets').select('job_id, packing_date, items, branch');
+    let sheetQuery = sheetQueryBase;
+    if (activeBranch) {
+      sheetQuery = activeBranch === 'UAE'
+        ? sheetQuery.or('branch.eq.UAE,branch.is.null')
+        : sheetQuery.eq('branch', activeBranch);
+    }
+    const firstSheetRes = await sheetQuery;
+    let branchSheets: Array<{ job_id: any; packing_date: any; items: any; branch?: any }> | null = firstSheetRes.data;
+    let sError = firstSheetRes.error;
+    if (sError && (sError.message?.includes('branch') || sError.code === '42703')) {
+      const fallback = await supabase.from('job_cost_sheets').select('job_id, packing_date, items');
+      branchSheets = fallback.data || [];
+      sError = fallback.error;
+    }
+    if (sError) throw sError;
+
+    let impQuery = supabase.from('import_clearance_cost_sheets').select('job_id, consignee, shipper_name, branch');
+    if (activeBranch) {
+      impQuery = activeBranch === 'UAE'
+        ? impQuery.or('branch.eq.UAE,branch.is.null')
+        : impQuery.eq('branch', activeBranch);
+    }
+    const firstImpRes = await impQuery;
+    let importClearanceSheets: Array<{ job_id: any; consignee: any; shipper_name: any; branch?: any }> | null = firstImpRes.data;
+    const impErr = firstImpRes.error;
+    if (impErr && (impErr.message?.includes('branch') || impErr.code === '42703')) {
+      const impFallback = await supabase.from('import_clearance_cost_sheets').select('job_id, consignee, shipper_name');
+      importClearanceSheets = impFallback.data || [];
+    }
+
+    const { data: dbJobs } = await fetchAllJobsFromDb(activeBranch);
+    const allKnownJobs: Job[] = [...(jobs || [])];
+    if (dbJobs && dbJobs.length > 0) {
+      dbJobs.forEach((dj: any) => {
+        if (!allKnownJobs.some(j => j.id === dj.id)) {
+          allKnownJobs.push(dj);
+        }
+      });
+    }
+
+    const sources = {
+      sheets: branchSheets || [],
+      knownJobs: allKnownJobs,
+      importSheets: importClearanceSheets || []
+    };
+    setLabourRawSources(sources);
+    return sources;
+  };
+
+  interface LabourManpowerLine {
+    manpowerName: string;
+    unit: string;
+    qtyUsed: number;
+    rate: number;
+    totalAmount: number;
+  }
+
+  interface LabourJobGroup {
+    jobNo: string;
+    shipperName: string;
+    packingDate: string;
+    manpowerMap: Map<string, LabourManpowerLine>;
+    jobTotalQty: number;
+    jobTotalAmount: number;
+  }
+
+  interface LabourVendorGroup {
+    vendorName: string;
+    jobsMap: Map<string, LabourJobGroup>;
+    manpowerSummaryMap: Map<string, LabourManpowerLine>;
+    totalQty: number;
+    totalAmount: number;
+  }
+
+  const buildLabourReportData = (
+    sources: { sheets: any[]; knownJobs: Job[]; importSheets: any[] },
+    vendorFilter: string,
+    startDate: string,
+    endDate: string
+  ) => {
+    const masterItemMap = new Map<number, InventoryItem>();
+    items.forEach(it => masterItemMap.set(Number(it.id), it));
+
+    const vendorsMap = new Map<string, LabourVendorGroup>();
+    const normalizedFilter = (vendorFilter || 'ALL').trim().toLowerCase();
+
+    (sources.sheets || []).forEach((sheet: any) => {
+      const job = findJobForSheet(sheet.job_id, sources.knownJobs);
+      const sheetDate = sheet.packing_date || job?.job_date || '';
+
+      if (startDate && (!sheetDate || sheetDate < startDate)) return;
+      if (endDate && (!sheetDate || sheetDate > endDate)) return;
+
+      const rawJobNo = job?.id || sheet.job_id || '';
+      const cleanJobNo = formatJobNoForExcel(rawJobNo) || getCleanJobNo(rawJobNo) || rawJobNo || '-';
+
+      let shipperName = getShipperDisplayName(job, sheet);
+      if (shipperName === 'N/A' && sources.importSheets) {
+        const matchingImport = sources.importSheets.find((ic: any) =>
+          ic.job_id === sheet.job_id ||
+          getCleanJobNo(ic.job_id || '') === getCleanJobNo(sheet.job_id) ||
+          formatJobNoForExcel(ic.job_id || '') === cleanJobNo
+        );
+        if (matchingImport?.consignee || matchingImport?.shipper_name) {
+          shipperName = (matchingImport.consignee || matchingImport.shipper_name).trim();
+        }
+      }
+
+      if (!Array.isArray(sheet.items)) return;
+
+      sheet.items.forEach((sheetItem: any) => {
+        const masterItem = masterItemMap.get(Number(sheetItem.inventory_id));
+        const isOutsource = Boolean(sheetItem.is_outsource ?? masterItem?.is_outsource);
+        if (!isOutsource) return;
+
+        const consumed = Math.max(0, (Number(sheetItem.issued_qty) || 0) - (Number(sheetItem.returned_qty) || 0));
+        if (consumed <= 0) return;
+
+        const vendorName = (masterItem?.vendor_name || sheetItem.vendor_name || 'Unspecified Vendor').trim();
+        const vendorKey = vendorName.toLowerCase();
+        if (normalizedFilter !== 'all' && vendorKey !== normalizedFilter) return;
+
+        const manpowerName = (
+          masterItem?.description ||
+          sheetItem.description ||
+          masterItem?.outsource_type ||
+          sheetItem.outsource_type ||
+          'Outsource Manpower'
+        ).trim();
+        const unit = (masterItem?.unit || sheetItem.unit || 'HR').trim();
+        const rate = Number(masterItem?.price ?? sheetItem.price ?? 0);
+        const totalAmount = Number((consumed * rate).toFixed(2));
+
+        if (!vendorsMap.has(vendorKey)) {
+          vendorsMap.set(vendorKey, {
+            vendorName,
+            jobsMap: new Map<string, LabourJobGroup>(),
+            manpowerSummaryMap: new Map<string, LabourManpowerLine>(),
+            totalQty: 0,
+            totalAmount: 0
+          });
+        }
+        const vendorGroup = vendorsMap.get(vendorKey)!;
+
+        const jobKey = cleanJobNo.toLowerCase();
+        if (!vendorGroup.jobsMap.has(jobKey)) {
+          vendorGroup.jobsMap.set(jobKey, {
+            jobNo: cleanJobNo,
+            shipperName,
+            packingDate: sheetDate || '-',
+            manpowerMap: new Map<string, LabourManpowerLine>(),
+            jobTotalQty: 0,
+            jobTotalAmount: 0
+          });
+        }
+        const jobGroup = vendorGroup.jobsMap.get(jobKey)!;
+        if (shipperName !== 'N/A' && jobGroup.shipperName === 'N/A') {
+          jobGroup.shipperName = shipperName;
+        }
+
+        const mpKey = `${manpowerName.toLowerCase()}__${rate}`;
+        const existingJobMp = jobGroup.manpowerMap.get(mpKey);
+        if (existingJobMp) {
+          existingJobMp.qtyUsed += consumed;
+          existingJobMp.totalAmount = Number((existingJobMp.totalAmount + totalAmount).toFixed(2));
+        } else {
+          jobGroup.manpowerMap.set(mpKey, {
+            manpowerName,
+            unit,
+            qtyUsed: consumed,
+            rate,
+            totalAmount
+          });
+        }
+
+        jobGroup.jobTotalQty += consumed;
+        jobGroup.jobTotalAmount = Number((jobGroup.jobTotalAmount + totalAmount).toFixed(2));
+
+        const existingVendorMp = vendorGroup.manpowerSummaryMap.get(mpKey);
+        if (existingVendorMp) {
+          existingVendorMp.qtyUsed += consumed;
+          existingVendorMp.totalAmount = Number((existingVendorMp.totalAmount + totalAmount).toFixed(2));
+        } else {
+          vendorGroup.manpowerSummaryMap.set(mpKey, {
+            manpowerName,
+            unit,
+            qtyUsed: consumed,
+            rate,
+            totalAmount
+          });
+        }
+
+        vendorGroup.totalQty += consumed;
+        vendorGroup.totalAmount = Number((vendorGroup.totalAmount + totalAmount).toFixed(2));
+      });
+    });
+
+    return Array.from(vendorsMap.values()).sort((a, b) => a.vendorName.localeCompare(b.vendorName));
+  };
+
+  const openLabourReportModal = async () => {
+    if (!selectedLabourVendor || (selectedLabourVendor !== 'ALL' && !availableLabourVendors.some(v => v.toLowerCase() === selectedLabourVendor.toLowerCase()))) {
+      const preferredVendor = availableLabourVendors.find(v => !v.toLowerCase().includes('writer relocations')) || availableLabourVendors[0] || 'ALL';
+      setSelectedLabourVendor(preferredVendor);
+    }
+    setShowLabourReportModal(true);
+    setLabourModalLoading(true);
+    try {
+      await fetchLabourReportSources();
+    } catch (err: any) {
+      console.error('Failed to preload labour data:', err);
+      setNotification({ message: 'Failed to load labour cost sheet data: ' + (err?.message || err), type: 'error' });
+    } finally {
+      setLabourModalLoading(false);
+    }
+  };
+
+  const handleExportOutsourceExcel = async (vendorOverride?: string) => {
+    if (items.length === 0) {
+      setNotification({ message: "No inventory items found to export.", type: 'error' });
+      return;
+    }
+
+    const targetVendor = vendorOverride ?? selectedLabourVendor ?? 'ALL';
+    const currency = getBranchDetails(activeBranch || 'UAE').currency || 'AED';
 
     setIsExporting(true);
     try {
-        // 1. Filter for Outsource items from the master list
-        const outsourceItems = items.filter(item => item.is_outsource === true);
+      const sources = await fetchLabourReportSources();
+      const vendorGroups = buildLabourReportData(sources, targetVendor, reportStartDate, reportEndDate);
 
-        if (outsourceItems.length === 0) {
-            setNotification({ message: "No outsource items found to export.", type: 'error' });
-            return;
-        }
+      if (vendorGroups.length === 0) {
+        const vendorLabel = targetVendor === 'ALL' ? 'any third-party vendor' : `"${targetVendor}"`;
+        setNotification({
+          message: `No labour usage found for ${vendorLabel} between ${reportStartDate} and ${reportEndDate}.`,
+          type: 'error'
+        });
+        return;
+      }
 
-        // 2. Fetch Job Cost Sheets in Date Range (based on packing_date)
-        // This is more accurate for "Labour Reports" as it ties consumption to the job's scheduled date
-        const { data: rangeSheets, error: sError } = await supabase
-            .from('job_cost_sheets')
-            .select('items, packing_date')
-            .gte('packing_date', reportStartDate)
-            .lte('packing_date', reportEndDate);
+      const workbook = XLSX.utils.book_new();
+      const usedSheetNames = new Set<string>();
+      const rateCol = `Rate (${currency})`;
+      const totalCol = `Total Amount (${currency})`;
 
-        if (sError) throw sError;
-
-        // 3. Aggregate Consumption from Sheets
-        const consumptionMap = new Map<number, number>();
-        (rangeSheets || []).forEach(sheet => {
-            if (sheet.items && Array.isArray(sheet.items)) {
-                sheet.items.forEach((item: any) => {
-                    const invId = Number(item.inventory_id);
-                    const consumed = (Number(item.issued_qty) || 0) - (Number(item.returned_qty) || 0);
-                    if (consumed !== 0) {
-                        const current = consumptionMap.get(invId) || 0;
-                        consumptionMap.set(invId, current + consumed);
-                    }
-                });
-            }
+      const buildVendorWorksheetRows = (group: LabourVendorGroup) => {
+        const rows: any[] = [];
+        const sortedJobs = Array.from(group.jobsMap.values()).sort((a, b) => {
+          const dateCmp = (a.packingDate || '').localeCompare(b.packingDate || '');
+          return dateCmp !== 0 ? dateCmp : a.jobNo.localeCompare(b.jobNo, undefined, { numeric: true });
         });
 
-        // 4. Prepare Report Data
-        // We show all outsource items that have some consumption in the range
-        // We use the CURRENT item.price (updated rate) as requested
-        const reportData = outsourceItems
-            .map(item => {
-                const totalConsumedInRange = consumptionMap.get(item.id) || 0;
-                
-                // If the user specifically mentioned "Item Sr 42 has 11 consumed", 
-                // they might want to see it even if it's 0 in the range? 
-                // Usually no, but let's ensure we are calculating it correctly.
-                if (totalConsumedInRange === 0) return null;
+        sortedJobs.forEach(jobGroup => {
+          const mpLines = Array.from(jobGroup.manpowerMap.values()).sort((a, b) =>
+            a.manpowerName.localeCompare(b.manpowerName)
+          );
 
-                return {
-                    'Item Code': item.code || '-',
-                    'Description': item.description,
-                    'Vendor': item.vendor_name || '-',
-                    'Rate': item.price, // This is the updated rate from the master list
-                    [`Consumed from (${reportStartDate} to ${reportEndDate})`]: totalConsumedInRange,
-                    'Rate x Consumed qty (AED Price)': (totalConsumedInRange * item.price).toFixed(2)
-                };
-            })
-            .filter(row => row !== null);
+          mpLines.forEach((mp, idx) => {
+            rows.push({
+              'Third-Party Vendor': group.vendorName,
+              'Job Number': idx === 0 ? jobGroup.jobNo : jobGroup.jobNo,
+              'Shipper Name': jobGroup.shipperName,
+              'Packing Date': jobGroup.packingDate,
+              'Manpower Name': mp.manpowerName,
+              'Unit': mp.unit,
+              'Qty Used': mp.qtyUsed,
+              [rateCol]: Number(mp.rate.toFixed(2)),
+              [totalCol]: Number(mp.totalAmount.toFixed(2))
+            });
+          });
 
-        if (reportData.length === 0) {
-            setNotification({ message: "No outsource consumption found in the selected date range. Please check the 'Packing Date' in your cost sheets.", type: 'error' });
-            return;
-        }
+          rows.push({
+            'Third-Party Vendor': group.vendorName,
+            'Job Number': `Job Total - ${jobGroup.jobNo}`,
+            'Shipper Name': jobGroup.shipperName,
+            'Packing Date': jobGroup.packingDate,
+            'Manpower Name': `Subtotal (${mpLines.length} ${mpLines.length === 1 ? 'role' : 'roles'})`,
+            'Unit': '',
+            'Qty Used': jobGroup.jobTotalQty,
+            [rateCol]: '',
+            [totalCol]: Number(jobGroup.jobTotalAmount.toFixed(2))
+          });
 
-        // 5. Generate Excel
-        const worksheet = XLSX.utils.json_to_sheet(reportData);
-        const workbook = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(workbook, worksheet, "Outsource Labour Report");
+          rows.push({
+            'Third-Party Vendor': '',
+            'Job Number': '',
+            'Shipper Name': '',
+            'Packing Date': '',
+            'Manpower Name': '',
+            'Unit': '',
+            'Qty Used': '',
+            [rateCol]: '',
+            [totalCol]: ''
+          });
+        });
 
-        // Set column widths
-        const wscols = [
-            {wch: 15}, // Item Code
-            {wch: 30}, // Description
-            {wch: 20}, // Vendor
-            {wch: 10}, // Rate
-            {wch: 35}, // Consumed from (Date range)
-            {wch: 30}  // Rate x Consumed qty
-        ];
-        worksheet['!cols'] = wscols;
+        rows.push({
+          'Third-Party Vendor': group.vendorName,
+          'Job Number': 'GRAND TOTAL',
+          'Shipper Name': `${sortedJobs.length} ${sortedJobs.length === 1 ? 'Job' : 'Jobs'}`,
+          'Packing Date': `${reportStartDate} to ${reportEndDate}`,
+          'Manpower Name': `All ${group.vendorName} Manpower`,
+          'Unit': '',
+          'Qty Used': group.totalQty,
+          [rateCol]: '',
+          [totalCol]: Number(group.totalAmount.toFixed(2))
+        });
 
-        const excelBuffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' });
-        const blob = new Blob([excelBuffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = `Outsource_Labour_Report_${reportStartDate}_to_${reportEndDate}.xlsx`;
-        link.click();
-        URL.revokeObjectURL(url);
+        return rows;
+      };
 
-        setNotification({ message: "Outsource Labour Report exported successfully!", type: 'success' });
+      const vendorSheetCols = [
+        { wch: 24 }, // Third-Party Vendor
+        { wch: 20 }, // Job Number
+        { wch: 28 }, // Shipper Name
+        { wch: 14 }, // Packing Date
+        { wch: 40 }, // Manpower Name
+        { wch: 10 }, // Unit
+        { wch: 12 }, // Qty Used
+        { wch: 14 }, // Rate
+        { wch: 20 }  // Total Amount
+      ];
+
+      if (targetVendor === 'ALL') {
+        const allVendorsSummaryRows = vendorGroups.map(vg => ({
+          'Third-Party Vendor': vg.vendorName,
+          'Jobs Count': vg.jobsMap.size,
+          'Total Qty Used': vg.totalQty,
+          [totalCol]: Number(vg.totalAmount.toFixed(2)),
+          'Period': `${reportStartDate} to ${reportEndDate}`
+        }));
+
+        const combinedQty = vendorGroups.reduce((sum, vg) => sum + vg.totalQty, 0);
+        const combinedAmount = Number(vendorGroups.reduce((sum, vg) => sum + vg.totalAmount, 0).toFixed(2));
+        allVendorsSummaryRows.push({
+          'Third-Party Vendor': 'GRAND TOTAL',
+          'Jobs Count': vendorGroups.reduce((sum, vg) => sum + vg.jobsMap.size, 0),
+          'Total Qty Used': combinedQty,
+          [totalCol]: combinedAmount,
+          'Period': `${reportStartDate} to ${reportEndDate}`
+        });
+
+        const summarySheetName = sanitizeExcelSheetName('All Vendors Summary', usedSheetNames);
+        const summaryWs = XLSX.utils.json_to_sheet(allVendorsSummaryRows);
+        summaryWs['!cols'] = [{ wch: 30 }, { wch: 14 }, { wch: 16 }, { wch: 22 }, { wch: 26 }];
+        XLSX.utils.book_append_sheet(workbook, summaryWs, summarySheetName);
+
+        vendorGroups.forEach(vg => {
+          const rows = buildVendorWorksheetRows(vg);
+          const ws = XLSX.utils.json_to_sheet(rows);
+          ws['!cols'] = vendorSheetCols;
+          const sheetName = sanitizeExcelSheetName(vg.vendorName, usedSheetNames);
+          XLSX.utils.book_append_sheet(workbook, ws, sheetName);
+        });
+      } else {
+        const vg = vendorGroups[0];
+        const rows = buildVendorWorksheetRows(vg);
+        const ws = XLSX.utils.json_to_sheet(rows);
+        ws['!cols'] = vendorSheetCols;
+        const sheetName = sanitizeExcelSheetName(vg.vendorName, usedSheetNames);
+        XLSX.utils.book_append_sheet(workbook, ws, sheetName);
+
+        const manpowerSummaryRows = Array.from(vg.manpowerSummaryMap.values())
+          .sort((a, b) => a.manpowerName.localeCompare(b.manpowerName))
+          .map(mp => ({
+            'Third-Party Vendor': vg.vendorName,
+            'Manpower Name': mp.manpowerName,
+            'Unit': mp.unit,
+            'Total Qty Used': mp.qtyUsed,
+            [rateCol]: Number(mp.rate.toFixed(2)),
+            [totalCol]: Number(mp.totalAmount.toFixed(2))
+          }));
+
+        manpowerSummaryRows.push({
+          'Third-Party Vendor': vg.vendorName,
+          'Manpower Name': 'GRAND TOTAL',
+          'Unit': '',
+          'Total Qty Used': vg.totalQty,
+          [rateCol]: '' as any,
+          [totalCol]: Number(vg.totalAmount.toFixed(2))
+        });
+
+        const mpSummarySheetName = sanitizeExcelSheetName('Manpower Summary', usedSheetNames);
+        const mpSummaryWs = XLSX.utils.json_to_sheet(manpowerSummaryRows);
+        mpSummaryWs['!cols'] = [{ wch: 26 }, { wch: 42 }, { wch: 10 }, { wch: 16 }, { wch: 14 }, { wch: 22 }];
+        XLSX.utils.book_append_sheet(workbook, mpSummaryWs, mpSummarySheetName);
+      }
+
+      const safeVendorFile =
+        targetVendor === 'ALL'
+          ? `All_Vendors_${activeBranch || 'UAE'}`
+          : targetVendor.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'Vendor';
+
+      const excelBuffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' });
+      const blob = new Blob([excelBuffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;charset=UTF-8'
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `Labour_Report_${safeVendorFile}_${reportStartDate}_to_${reportEndDate}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+
+      setNotification({
+        message: targetVendor === 'ALL'
+          ? `Exported separate Excel sheets for ${vendorGroups.length} third-party vendors!`
+          : `Exported Labour Report for ${vendorGroups[0].vendorName}!`,
+        type: 'success'
+      });
+      setShowLabourReportModal(false);
     } catch (error: any) {
-        console.error("Export failed:", error);
-        setNotification({ message: "Error exporting report: " + error.message, type: 'error' });
+      console.error("Export failed:", error);
+      setNotification({ message: "Error exporting report: " + error.message, type: 'error' });
     } finally {
-        setIsExporting(false);
+      setIsExporting(false);
     }
   };
 
@@ -2544,8 +2908,9 @@ export const Inventory: React.FC<InventoryProps> = ({
                       <span>Monthly Stock</span>
                   </button>
                   <button 
-                      onClick={handleExportOutsourceExcel}
+                      onClick={openLabourReportModal}
                       disabled={isExporting}
+                      title="Select third-party vendor to download separate Excel labour report"
                       className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 bg-blue-600 text-white px-3.5 py-2.5 rounded-xl text-[9px] font-black uppercase tracking-widest hover:bg-blue-700 transition-all disabled:opacity-50 active:scale-95 shadow-lg shadow-blue-100 cursor-pointer"
                   >
                       {isExporting ? <Loader2 className="w-3 h-3 animate-spin" /> : <ClipboardList className="w-3 h-3" />}
@@ -4575,6 +4940,243 @@ export const Inventory: React.FC<InventoryProps> = ({
           </div>
         </div>
       )}
+
+      {/* Third-Party Vendor Labour Excel Report Modal */}
+      {showLabourReportModal && (() => {
+        const currency = getBranchDetails(activeBranch || 'UAE').currency || 'AED';
+        const previewGroups = labourRawSources
+          ? buildLabourReportData(labourRawSources, selectedLabourVendor, reportStartDate, reportEndDate)
+          : [];
+        const previewTotalJobs = previewGroups.reduce((sum, vg) => sum + vg.jobsMap.size, 0);
+        const previewTotalQty = previewGroups.reduce((sum, vg) => sum + vg.totalQty, 0);
+        const previewTotalAmount = previewGroups.reduce((sum, vg) => sum + vg.totalAmount, 0);
+
+        return (
+          <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[115] flex items-center justify-center p-4 animate-in fade-in duration-200">
+            <div className="bg-white rounded-[2rem] w-full max-w-3xl max-h-[90vh] shadow-2xl overflow-hidden border border-slate-100 flex flex-col">
+              {/* Header */}
+              <div className="p-6 bg-gradient-to-r from-blue-50 to-slate-50 border-b border-blue-100/80 flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-3.5">
+                  <div className="w-11 h-11 rounded-2xl bg-blue-600 text-white flex items-center justify-center shadow-md shadow-blue-200 shrink-0">
+                    <ClipboardList className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-black text-slate-900 tracking-tight leading-none">
+                      Third-Party Labour Report
+                    </h3>
+                    <p className="text-[11px] font-bold text-blue-700 uppercase tracking-wider mt-1">
+                      Select Third-Party Vendor • Separate Excel Sheet Export
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowLabourReportModal(false)}
+                  className="p-2 hover:bg-white/80 rounded-xl text-slate-400 hover:text-slate-600 transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Body */}
+              <div className="p-6 sm:p-7 space-y-5 overflow-y-auto custom-scrollbar flex-1">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {/* Vendor Dropdown List Box */}
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-black text-slate-500 uppercase tracking-wider block">
+                      Third-Party Company / Vendor
+                    </label>
+                    <div className="relative">
+                      <select
+                        value={selectedLabourVendor}
+                        onChange={(e) => setSelectedLabourVendor(e.target.value)}
+                        className="w-full pl-4 pr-10 py-3 bg-slate-50 border-2 border-blue-100 rounded-xl text-sm font-black text-slate-800 outline-none focus:border-blue-500 transition-colors appearance-none cursor-pointer"
+                      >
+                        <option value="ALL">All Third-Party Vendors (Separate Sheet per Vendor)</option>
+                        {availableLabourVendors.map(v => (
+                          <option key={v} value={v}>
+                            {v}
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown className="w-4 h-4 text-blue-600 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    </div>
+                  </div>
+
+                  {/* Period Picker */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-[11px] font-black text-slate-500 uppercase tracking-wider">
+                        Report Date Range
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const now = new Date();
+                            setReportStartDate(new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0]);
+                            setReportEndDate(new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().split('T')[0]);
+                          }}
+                          className="text-[9px] font-black uppercase tracking-wider text-blue-600 hover:bg-blue-50 px-2 py-0.5 rounded-md cursor-pointer"
+                        >
+                          This Month
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const now = new Date();
+                            setReportStartDate(new Date(now.getFullYear(), now.getMonth() - 1, 1).toISOString().split('T')[0]);
+                            setReportEndDate(new Date(now.getFullYear(), now.getMonth(), 0).toISOString().split('T')[0]);
+                          }}
+                          className="text-[9px] font-black uppercase tracking-wider text-slate-500 hover:bg-slate-100 px-2 py-0.5 rounded-md cursor-pointer"
+                        >
+                          Last Month
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 bg-slate-50 border-2 border-slate-200 rounded-xl px-3 py-2.5">
+                      <Calendar className="w-4 h-4 text-blue-600 shrink-0" />
+                      <input
+                        type="date"
+                        value={reportStartDate}
+                        onChange={(e) => setReportStartDate(e.target.value)}
+                        className="flex-1 text-xs font-black text-slate-800 bg-transparent outline-none cursor-pointer"
+                      />
+                      <span className="text-[10px] font-bold text-slate-400">to</span>
+                      <input
+                        type="date"
+                        value={reportEndDate}
+                        onChange={(e) => setReportEndDate(e.target.value)}
+                        className="flex-1 text-xs font-black text-slate-800 bg-transparent outline-none cursor-pointer"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Live Summary Stats */}
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-100">
+                    <span className="text-[10px] font-black text-slate-400 uppercase tracking-wider block">Jobs Matched</span>
+                    <span className="text-lg font-black text-slate-900 mt-0.5 block">
+                      {labourModalLoading ? '...' : previewTotalJobs}
+                    </span>
+                  </div>
+                  <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-100">
+                    <span className="text-[10px] font-black text-slate-400 uppercase tracking-wider block">Total Qty Used</span>
+                    <span className="text-lg font-black text-blue-700 mt-0.5 block">
+                      {labourModalLoading ? '...' : previewTotalQty}
+                    </span>
+                  </div>
+                  <div className="p-3.5 bg-emerald-50/70 rounded-2xl border border-emerald-100">
+                    <span className="text-[10px] font-black text-emerald-700 uppercase tracking-wider block">Total Amount ({currency})</span>
+                    <span className="text-lg font-black text-emerald-700 mt-0.5 block">
+                      {labourModalLoading ? '...' : previewTotalAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Live Preview Table */}
+                <div className="border border-slate-200 rounded-2xl overflow-hidden bg-white">
+                  <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">
+                      Report Preview — Job Number / Shipper Name • Manpower Name: Qty Used / Total Amount
+                    </span>
+                    <span className="text-[10px] font-bold text-blue-600">
+                      {selectedLabourVendor === 'ALL' ? `${previewGroups.length} Vendor Sheet(s)` : selectedLabourVendor}
+                    </span>
+                  </div>
+                  <div className="max-h-64 overflow-y-auto custom-scrollbar">
+                    {labourModalLoading ? (
+                      <div className="py-10 flex items-center justify-center gap-2 text-xs font-bold text-slate-400">
+                        <Loader2 className="w-4 h-4 animate-spin text-blue-600" /> Loading cost sheets...
+                      </div>
+                    ) : previewGroups.length === 0 ? (
+                      <div className="py-10 text-center text-xs font-bold text-slate-400">
+                        No labour usage found for {selectedLabourVendor === 'ALL' ? 'any vendor' : selectedLabourVendor} in this date range.
+                      </div>
+                    ) : (
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-50/80 text-[9px] font-black text-slate-400 uppercase tracking-wider border-b border-slate-100 sticky top-0">
+                          <tr>
+                            <th className="px-4 py-2.5">Job Number / Shipper Name</th>
+                            <th className="px-4 py-2.5">Manpower Name</th>
+                            <th className="px-4 py-2.5 text-right">Qty Used</th>
+                            <th className="px-4 py-2.5 text-right">Total Amount ({currency})</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {previewGroups.flatMap(vg =>
+                            Array.from(vg.jobsMap.values()).map(jg => {
+                              const mpEntries = Array.from(jg.manpowerMap.values());
+                              return (
+                                <tr key={`${vg.vendorName}-${jg.jobNo}`} className="hover:bg-slate-50/80 align-top">
+                                  <td className="px-4 py-3">
+                                    <div className="font-black text-slate-800">{jg.jobNo}</div>
+                                    <div className="text-[11px] font-semibold text-slate-500">{jg.shipperName}</div>
+                                    {selectedLabourVendor === 'ALL' && (
+                                      <span className="inline-block mt-1 px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[9px] font-black">
+                                        {vg.vendorName}
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="px-4 py-3 space-y-1">
+                                    {mpEntries.map((mp, idx) => (
+                                      <div key={idx} className="font-bold text-slate-700">
+                                        {mp.manpowerName}
+                                      </div>
+                                    ))}
+                                  </td>
+                                  <td className="px-4 py-3 text-right space-y-1 font-mono font-black text-slate-800">
+                                    {mpEntries.map((mp, idx) => (
+                                      <div key={idx}>{mp.qtyUsed}</div>
+                                    ))}
+                                  </td>
+                                  <td className="px-4 py-3 text-right space-y-1 font-mono font-black text-emerald-700">
+                                    {mpEntries.map((mp, idx) => (
+                                      <div key={idx}>{mp.totalAmount.toFixed(2)}</div>
+                                    ))}
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Footer */}
+              <div className="p-6 bg-slate-50/80 border-t border-slate-100 flex items-center justify-end gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowLabourReportModal(false)}
+                  disabled={isExporting}
+                  className="px-5 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider text-slate-600 hover:bg-slate-200 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportOutsourceExcel(selectedLabourVendor)}
+                  disabled={isExporting || labourModalLoading || previewGroups.length === 0}
+                  className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-2 transition-all shadow-lg shadow-blue-200 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileDown className="w-4 h-4" />}
+                  <span>
+                    {isExporting
+                      ? 'Generating Excel...'
+                      : selectedLabourVendor === 'ALL'
+                        ? 'Download Separate Sheets Excel'
+                        : `Download ${selectedLabourVendor} Excel`}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Notification Toast */}
       {notification && (

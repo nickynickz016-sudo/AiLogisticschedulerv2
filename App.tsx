@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { getUAEToday, getCleanJobNo, getJobDayNumber, isMultiDayJob, normalizeResourceName, safeLocalStorage, safeSessionStorage } from './utils';
+import { getUAEToday, getCleanJobNo, getJobDayNumber, isMultiDayJob, normalizeResourceName, normalizeResourceKey, safeLocalStorage, safeSessionStorage } from './utils';
 import { Sidebar } from './components/Sidebar';
 import { Dashboard } from './components/Dashboard';
 import { ScheduleView } from './components/ScheduleView';
@@ -390,6 +390,7 @@ const App: React.FC = () => {
   const currentUserRef = useRef<UserProfile | null>(currentUser);
   const lastMutationAtRef = useRef<number>(0);
   const fetchJobsSeqRef = useRef<number>(0);
+  const missingJobColumnsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     allCredentialsRef.current = allCredentials;
@@ -664,14 +665,18 @@ const App: React.FC = () => {
           const rawVehicles = Array.isArray(j.vehicles)
             ? j.vehicles
             : (j.vehicle ? j.vehicle.split(',').map((s: string) => s.trim()) : []);
-          const rawCrew = Array.isArray(j.writer_crew) ? j.writer_crew : [];
+          const rawCrew = Array.isArray(j.writer_crew)
+            ? j.writer_crew
+            : (typeof j.writer_crew === 'string'
+                ? j.writer_crew.replace(/^\{|\}$/g, '').split(',').map((s: string) => s.replace(/^"|"$/g, '').trim())
+                : []);
           return {
             ...j,
             branch: j.branch || currentBranch,
             is_confirmed,
             team_leader: typeof j.team_leader === 'string' ? normalizeResourceName(j.team_leader) : j.team_leader,
-            writer_crew: rawCrew.map((c: any) => typeof c === 'string' ? normalizeResourceName(c) : '').filter(Boolean),
-            vehicles: rawVehicles.map((v: any) => typeof v === 'string' ? normalizeResourceName(v) : '').filter(Boolean)
+            writer_crew: Array.from(new Set(rawCrew.map((c: any) => typeof c === 'string' ? normalizeResourceName(c) : '').filter(Boolean))),
+            vehicles: Array.from(new Set(rawVehicles.map((v: any) => typeof v === 'string' ? normalizeResourceName(v) : '').filter(Boolean)))
           };
         });
 
@@ -784,7 +789,7 @@ const App: React.FC = () => {
             status: typeof p.status === 'string' ? p.status.trim() : p.status,
             employee_id: typeof p.employee_id === 'string' ? p.employee_id.trim() : p.employee_id,
             emirates_id: typeof p.emirates_id === 'string' ? p.emirates_id.trim() : p.emirates_id,
-          }));
+          })).sort((a: any, b: any) => (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' }));
           setPersonnel(cleaned);
           safeLocalStorage.setItem(`writer_local_personnel_data_${currentBranch}`, JSON.stringify(cleaned));
         }
@@ -831,7 +836,7 @@ const App: React.FC = () => {
             branch: v.branch || currentBranch,
             name: typeof v.name === 'string' ? normalizeResourceName(v.name) : v.name,
             plate: typeof v.plate === 'string' ? v.plate.trim() : v.plate,
-          }));
+          })).sort((a: any, b: any) => (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' }));
           setVehicles(normalized);
           safeLocalStorage.setItem(`writer_local_vehicles_data_${currentBranch}`, JSON.stringify(normalized));
         }
@@ -1446,11 +1451,18 @@ const App: React.FC = () => {
       fetchChecklists();
       fetchActivityLogs();
 
-      // Poll for job updates, settings, activity logs and credentials synchronisation (every 10 seconds)
+      // Poll for job updates, settings, activity logs and personnel/fleet synchronisation
+      let pollTick = 0;
       const interval = setInterval(() => {
+        pollTick += 1;
         fetchJobs();
         fetchSettings();
         fetchActivityLogs();
+        // Refresh crew & fleet every 30 seconds so newly added/edited crew appear across all open sessions
+        if (pollTick % 3 === 0) {
+          fetchPersonnel();
+          fetchVehicles();
+        }
       }, 10000);
       return () => clearInterval(interval);
     }
@@ -1459,8 +1471,11 @@ const App: React.FC = () => {
   useEffect(() => {
     if (activeTab === 'activity-log') {
       fetchActivityLogs();
+    } else if (activeTab === 'schedule' || activeTab === 'approvals' || activeTab === 'resources' || activeTab === 'warehouse' || activeTab === 'transporter') {
+      fetchPersonnel();
+      fetchVehicles();
     }
-  }, [activeTab, fetchActivityLogs]);
+  }, [activeTab, fetchActivityLogs, fetchPersonnel, fetchVehicles]);
 
   // Friday Auto-Backup background checker/cron-like utility for Admin
   useEffect(() => {
@@ -1760,18 +1775,29 @@ const App: React.FC = () => {
   const unreadCount = notifications ? notifications.filter(n => !n.read).length : 0;
 
   // Helper for safe Supabase operations — strips ONLY specific missing columns reported by PostgREST
+  // and caches known missing columns per session to avoid redundant failed round-trips
   const updateJobInSupabase = async (jobId: string, payload: any) => {
     const { day_dates, ...initialPayload } = payload;
-    let currentPayload: Record<string, any> = { ...initialPayload };
+    let currentPayload: Record<string, any> = {};
+    Object.entries(initialPayload).forEach(([k, v]) => {
+      if (!missingJobColumnsRef.current.has(k)) {
+        currentPayload[k] = v;
+      }
+    });
     let lastError: any = null;
 
     for (let attempt = 0; attempt < 8; attempt++) {
-      const { error } = await supabase.from('jobs').update(currentPayload).eq('id', jobId);
-      if (!error) return { error: null };
+      const { data, error } = await supabase
+        .from('jobs')
+        .update(currentPayload)
+        .eq('id', jobId)
+        .select('id, team_leader, writer_crew, vehicles, truck_qty');
+      if (!error) return { error: null, data };
       lastError = error;
 
       const missingCol = extractMissingColumn(error.message);
       if (missingCol && missingCol in currentPayload) {
+        missingJobColumnsRef.current.add(missingCol);
         console.warn(`Supabase jobs.update skipped missing column "${missingCol}"`);
         const { [missingCol]: _omitted, ...nextPayload } = currentPayload;
         currentPayload = nextPayload;
@@ -1784,6 +1810,7 @@ const App: React.FC = () => {
         const colToDrop = optionalMetaCols.find(c => c in currentPayload && error.message?.includes(c))
           || optionalMetaCols.find(c => c in currentPayload);
         if (colToDrop) {
+          missingJobColumnsRef.current.add(colToDrop);
           const { [colToDrop]: _omitted, ...nextPayload } = currentPayload;
           currentPayload = nextPayload;
           continue;
@@ -1791,15 +1818,21 @@ const App: React.FC = () => {
       }
       break;
     }
-    return { error: lastError };
+    return { error: lastError, data: null };
   };
 
   const insertJobsInSupabase = async (jobsToInsert: Job[]) => {
     const currentBranch = activeBranch || 'UAE';
-    let currentRows: Record<string, any>[] = jobsToInsert.map(({ day_dates, ...j }: any) => ({
-      ...j,
-      branch: j.branch || currentBranch
-    }));
+    let currentRows: Record<string, any>[] = jobsToInsert.map(({ day_dates, ...j }: any) => {
+      const row: Record<string, any> = {
+        ...j,
+        branch: j.branch || currentBranch
+      };
+      missingJobColumnsRef.current.forEach(col => {
+        delete row[col];
+      });
+      return row;
+    });
     let lastError: any = null;
 
     for (let attempt = 0; attempt < 8; attempt++) {
@@ -1809,6 +1842,7 @@ const App: React.FC = () => {
 
       const missingCol = extractMissingColumn(error.message);
       if (missingCol && currentRows.some(r => missingCol in r)) {
+        missingJobColumnsRef.current.add(missingCol);
         console.warn(`Supabase jobs.insert skipped missing column "${missingCol}"`);
         currentRows = currentRows.map(({ [missingCol]: _omitted, ...rest }) => rest);
         continue;
@@ -1819,6 +1853,7 @@ const App: React.FC = () => {
         const colToDrop = optionalMetaCols.find(c => currentRows.some(r => c in r) && error.message?.includes(c))
           || optionalMetaCols.find(c => currentRows.some(r => c in r));
         if (colToDrop) {
+          missingJobColumnsRef.current.add(colToDrop);
           currentRows = currentRows.map(({ [colToDrop]: _omitted, ...rest }) => rest);
           continue;
         }
@@ -2077,6 +2112,9 @@ const App: React.FC = () => {
     const normalizedTargetVehicles = Array.from(new Set((job.vehicles || []).map(v => normalizeResourceName(v)).filter(Boolean)));
     const normalizedTargetTL = normalizeResourceName(job.team_leader);
     const effectiveBranch = job.branch || oldJob?.branch || currentBranch;
+    // Regular Job Schedule edits (ScheduleView Edit Modal) do NOT edit crew/TL/vehicles.
+    // Never send stale allocation fields during standard Job Schedule edits so concurrent Ops Admin allocations can never be wiped!
+    const editsAllocationFields = Boolean(job.is_warehouse_activity || oldJob?.is_warehouse_activity || job.is_transporter || oldJob?.is_transporter);
 
     const updateData: any = {
         title: newCleanNo || currentTargetId,
@@ -2096,14 +2134,17 @@ const App: React.FC = () => {
         special_requests: job.special_requests,
         shuttle: job.shuttle,
         long_carry: job.long_carry,
-        team_leader: normalizedTargetTL,
-        writer_crew: normalizedTargetCrew,
-        vehicles: normalizedTargetVehicles,
-        vehicle: normalizedTargetVehicles.join(', '),
         activity_name: job.activity_name,
         last_edited_by: currentUser?.name || 'Unknown',
         last_edited_at: Date.now()
     };
+
+    if (editsAllocationFields) {
+      updateData.team_leader = normalizedTargetTL;
+      updateData.writer_crew = normalizedTargetCrew;
+      updateData.vehicles = normalizedTargetVehicles;
+      updateData.vehicle = normalizedTargetVehicles.join(', ');
+    }
 
     const { error } = await updateJobInSupabase(currentTargetId, updateData);
 
@@ -2166,15 +2207,15 @@ const App: React.FC = () => {
         matchedJobIds.add(existingJob.id);
         matchedJobIds.add(prevExistingId);
 
-        // Preserve each sibling day's own crew/TL/vehicles if already allocated!
-        // Editing job details on Day 1 must NEVER wipe crews/vehicles assigned on Day 2, Day 3, etc.
+        // Preserve each sibling day's own crew/TL/vehicles strictly!
+        // Standard Job Schedule edits never modify allocation fields — never copy another day's crew onto a sibling day.
         const existingTL = normalizeResourceName(existingJob.team_leader);
         const existingCrew = (existingJob.writer_crew || []).map(c => normalizeResourceName(c)).filter(Boolean);
         const existingVehicles = (existingJob.vehicles || []).map(v => normalizeResourceName(v)).filter(Boolean);
 
-        const preservedTL = existingTL || normalizedTargetTL;
-        const preservedCrew = existingCrew.length > 0 ? existingCrew : normalizedTargetCrew;
-        const preservedVehicles = existingVehicles.length > 0 ? existingVehicles : normalizedTargetVehicles;
+        const preservedTL = editsAllocationFields ? (existingTL || normalizedTargetTL) : existingTL;
+        const preservedCrew = editsAllocationFields ? (existingCrew.length > 0 ? existingCrew : normalizedTargetCrew) : existingCrew;
+        const preservedVehicles = editsAllocationFields ? (existingVehicles.length > 0 ? existingVehicles : normalizedTargetVehicles) : existingVehicles;
         const preservedStatus = existingJob.status || (isSunday && currentUser.role !== UserRole.ADMIN ? JobStatus.PENDING_ADD : JobStatus.ACTIVE);
 
         jobsToUpdate.push({
@@ -2305,17 +2346,19 @@ const App: React.FC = () => {
           special_requests: updateJob.special_requests,
           shuttle: updateJob.shuttle,
           long_carry: updateJob.long_carry,
-          team_leader: updateJob.team_leader,
-          writer_crew: updateJob.writer_crew,
-          vehicles: updateJob.vehicles,
-          vehicle: updateJob.vehicle,
-          truck_qty: updateJob.truck_qty !== undefined ? updateJob.truck_qty : 1,
           activity_name: updateJob.activity_name,
           status: updateJob.status,
           branch: updateJob.branch || effectiveBranch,
           last_edited_by: updateJob.last_edited_by,
           last_edited_at: updateJob.last_edited_at
         };
+        if (editsAllocationFields) {
+          updatePayload.team_leader = updateJob.team_leader;
+          updatePayload.writer_crew = updateJob.writer_crew;
+          updatePayload.vehicles = updateJob.vehicles;
+          updatePayload.vehicle = updateJob.vehicle;
+          updatePayload.truck_qty = updateJob.truck_qty !== undefined ? updateJob.truck_qty : 1;
+        }
         await updateJobInSupabase(updateJob.id, updatePayload);
       }
     }
@@ -2353,22 +2396,36 @@ const App: React.FC = () => {
       : `Updated job schedule #${currentTargetId} for shipper "${job.shipper_name}"`;
 
     // Compute concrete field diffs and reasons for audit log
+    // When standard Job Schedule details are edited (!editsAllocationFields), allocation fields are never mutated
+    const effectiveLoggedJob: Job = editsAllocationFields
+      ? job
+      : {
+          ...job,
+          team_leader: oldJob?.team_leader ?? job.team_leader,
+          writer_crew: oldJob?.writer_crew ?? job.writer_crew,
+          vehicles: oldJob?.vehicles ?? job.vehicles,
+          vehicle: oldJob?.vehicle ?? job.vehicle,
+          truck_qty: oldJob?.truck_qty ?? job.truck_qty
+        };
+
     const changes: string[] = [];
     if (oldJob) {
-      if (oldJob.job_date !== job.job_date) changes.push(`Date: ${oldJob.job_date} → ${job.job_date}`);
+      if (oldJob.job_date !== effectiveLoggedJob.job_date) changes.push(`Date: ${oldJob.job_date} → ${effectiveLoggedJob.job_date}`);
       if ((oldJob.branch || 'UAE') !== effectiveBranch) changes.push(`Branch: ${oldJob.branch || 'UAE'} → ${effectiveBranch}`);
-      if (oldJob.team_leader !== job.team_leader) changes.push(`Team Leader: ${oldJob.team_leader || 'None'} → ${job.team_leader || 'None'}`);
-      if (JSON.stringify(oldJob.vehicles || []) !== JSON.stringify(job.vehicles || [])) {
-        changes.push(`Vehicles: [${(oldJob.vehicles || []).join(', ')}] → [${(job.vehicles || []).join(', ')}]`);
+      if (editsAllocationFields) {
+        if (oldJob.team_leader !== effectiveLoggedJob.team_leader) changes.push(`Team Leader: ${oldJob.team_leader || 'None'} → ${effectiveLoggedJob.team_leader || 'None'}`);
+        if (JSON.stringify(oldJob.vehicles || []) !== JSON.stringify(effectiveLoggedJob.vehicles || [])) {
+          changes.push(`Vehicles: [${(oldJob.vehicles || []).join(', ')}] → [${(effectiveLoggedJob.vehicles || []).join(', ')}]`);
+        }
+        if (JSON.stringify(oldJob.writer_crew || []) !== JSON.stringify(effectiveLoggedJob.writer_crew || [])) {
+          changes.push(`Crew: ${(oldJob.writer_crew || []).length} → ${(effectiveLoggedJob.writer_crew || []).length} members`);
+        }
       }
-      if (JSON.stringify(oldJob.writer_crew || []) !== JSON.stringify(job.writer_crew || [])) {
-        changes.push(`Crew: ${(oldJob.writer_crew || []).length} → ${(job.writer_crew || []).length} members`);
-      }
-      if (oldJob.volume_cbm !== job.volume_cbm) changes.push(`Volume: ${oldJob.volume_cbm ?? 0} CBM → ${job.volume_cbm ?? 0} CBM`);
-      if (oldJob.duration !== job.duration) changes.push(`Duration: ${oldJob.duration || 1}d → ${job.duration || 1}d`);
-      if (oldJob.shipper_phone !== job.shipper_phone) changes.push(`Shipper contact updated`);
-      if (oldJob.location !== job.location) changes.push(`Location: "${oldJob.location || ''}" → "${job.location || ''}"`);
-      if (oldJob.status !== job.status) changes.push(`Status: ${oldJob.status} → ${job.status}`);
+      if (oldJob.volume_cbm !== effectiveLoggedJob.volume_cbm) changes.push(`Volume: ${oldJob.volume_cbm ?? 0} CBM → ${effectiveLoggedJob.volume_cbm ?? 0} CBM`);
+      if (oldJob.duration !== effectiveLoggedJob.duration) changes.push(`Duration: ${oldJob.duration || 1}d → ${effectiveLoggedJob.duration || 1}d`);
+      if (oldJob.shipper_phone !== effectiveLoggedJob.shipper_phone) changes.push(`Shipper contact updated`);
+      if (oldJob.location !== effectiveLoggedJob.location) changes.push(`Location: "${oldJob.location || ''}" → "${effectiveLoggedJob.location || ''}"`);
+      if (oldJob.status !== effectiveLoggedJob.status) changes.push(`Status: ${oldJob.status} → ${effectiveLoggedJob.status}`);
     }
     const affectedSummary = changes.length > 0 ? changes.join(' | ') : 'Job operational specifications updated';
     const reasonDesc = changes.some(c => c.startsWith('Date:')) 
@@ -2384,11 +2441,13 @@ const App: React.FC = () => {
       actionDesc,
       job.activity_name || job.shipper_name,
       oldJob,
-      job,
+      effectiveLoggedJob,
       currentUser,
       reasonDesc,
       affectedSummary
     );
+
+    // Sync local state with authoritative database rows after multi-day/detail edit
     await fetchJobs();
   };
 
@@ -2579,12 +2638,95 @@ const App: React.FC = () => {
     }
   };
 
-  const handleUpdateJobAllocation = async (jobId: string, allocation: { team_leader: string, vehicles: string[], writer_crew: string[], truck_qty?: number }): Promise<boolean> => {
+  const handleUpdateJobAllocation = async (
+    jobId: string,
+    allocation: { team_leader: string, vehicles: string[], writer_crew: string[], truck_qty?: number },
+    baseline?: { team_leader: string, vehicles: string[], writer_crew: string[] }
+  ): Promise<boolean> => {
     const previousJobsSnapshot = jobs;
     const job = jobs.find(j => j.id === jobId);
-    const cleanedTeamLeader = normalizeResourceName(allocation.team_leader);
-    const cleanedVehicles = Array.from(new Set((allocation.vehicles || []).map(v => normalizeResourceName(v)).filter(Boolean)));
-    const cleanedCrew = Array.from(new Set((allocation.writer_crew || []).map(c => normalizeResourceName(c)).filter(Boolean)));
+    let cleanedTeamLeader = normalizeResourceName(allocation.team_leader);
+    let cleanedVehicles = Array.from(new Set((allocation.vehicles || []).map(v => normalizeResourceName(v)).filter(Boolean)));
+    let cleanedCrew = Array.from(new Set((allocation.writer_crew || []).map(c => normalizeResourceName(c)).filter(Boolean)));
+
+    // 3-WAY CONCURRENT MERGE SAFEGUARD:
+    // Fetch live DB row right before writing so if another coordinator added a crew member or vehicle
+    // while this user had the modal open, BOTH edits are preserved instead of silently overwriting each other!
+    const parseDbArray = (raw: any): string[] => {
+      if (Array.isArray(raw)) return raw;
+      if (typeof raw === 'string' && raw.trim()) {
+        const trimmed = raw.trim();
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+          return trimmed.slice(1, -1).split(',').map(s => s.replace(/^"|"$/g, '').trim()).filter(Boolean);
+        }
+        return trimmed.split(',').map(s => s.trim()).filter(Boolean);
+      }
+      return [];
+    };
+
+    const mergeResourceList = (baseList: string[], liveList: string[], desiredList: string[]): string[] => {
+      const baseKeys = new Set(baseList.map(normalizeResourceKey).filter(Boolean));
+      const desiredKeys = new Set(desiredList.map(normalizeResourceKey).filter(Boolean));
+      // Items explicitly removed by this user (present in baseline, absent in desired)
+      const explicitlyRemoved = new Set<string>();
+      baseKeys.forEach(k => {
+        if (!desiredKeys.has(k)) explicitlyRemoved.add(k);
+      });
+      // Start with live DB items (preserving concurrent additions by other users) minus explicit removals
+      const merged: string[] = [];
+      const seen = new Set<string>();
+      for (const item of liveList) {
+        const norm = normalizeResourceName(item);
+        const key = normalizeResourceKey(norm);
+        if (!key || explicitlyRemoved.has(key) || seen.has(key)) continue;
+        seen.add(key);
+        merged.push(norm);
+      }
+      // Append all desired items (including newly added items by this user)
+      for (const item of desiredList) {
+        const norm = normalizeResourceName(item);
+        const key = normalizeResourceKey(norm);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        merged.push(norm);
+      }
+      return merged;
+    };
+
+    let liveBeforeWrite: { team_leader?: string; writer_crew?: string[]; vehicles?: string[] } | null = null;
+    try {
+      const { data: liveRow } = await supabase
+        .from('jobs')
+        .select('team_leader, writer_crew, vehicles, vehicle')
+        .eq('id', jobId)
+        .maybeSingle();
+
+      if (liveRow) {
+        const liveCrew = Array.from(new Set(parseDbArray(liveRow.writer_crew).map(normalizeResourceName).filter(Boolean)));
+        const liveVehRaw = Array.isArray(liveRow.vehicles) && liveRow.vehicles.length > 0
+          ? liveRow.vehicles
+          : parseDbArray(liveRow.vehicle);
+        const liveVehicles = Array.from(new Set(liveVehRaw.map(normalizeResourceName).filter(Boolean)));
+        const liveTL = normalizeResourceName(liveRow.team_leader);
+        liveBeforeWrite = { team_leader: liveTL, writer_crew: liveCrew, vehicles: liveVehicles };
+
+        if (baseline) {
+          const baseCrew = Array.from(new Set((baseline.writer_crew || []).map(normalizeResourceName).filter(Boolean)));
+          const baseVehicles = Array.from(new Set((baseline.vehicles || []).map(normalizeResourceName).filter(Boolean)));
+          const baseTL = normalizeResourceName(baseline.team_leader);
+
+          cleanedCrew = mergeResourceList(baseCrew, liveCrew, cleanedCrew);
+          cleanedVehicles = mergeResourceList(baseVehicles, liveVehicles, cleanedVehicles);
+          // If this user did NOT touch Team Leader, keep the live DB Team Leader in case another user updated it
+          if (normalizeResourceKey(cleanedTeamLeader) === normalizeResourceKey(baseTL) && liveTL !== baseTL) {
+            cleanedTeamLeader = liveTL;
+          }
+        }
+      }
+    } catch (preflightErr) {
+      console.warn('Allocation preflight live check skipped:', preflightErr);
+    }
+
     const computedTruckQty = allocation.truck_qty !== undefined
       ? allocation.truck_qty
       : (job?.truck_qty ?? (cleanedVehicles.filter(v => !/bus/i.test(v)).length || 1));
@@ -2603,16 +2745,36 @@ const App: React.FC = () => {
     // Optimistically update local state immediately so 10s poll or instant close never loses changes
     setJobs(prev => prev.map(j => j.id === jobId ? { ...j, ...payload } : j));
     
-    const { error } = await updateJobInSupabase(jobId, payload);
+    const { error, data: updatedRows } = await updateJobInSupabase(jobId, payload);
     if (error) {
       // Revert optimistic state on failure
       setJobs(previousJobsSnapshot);
       addNotification(`Failed to save crew/fleet allocation for ${jobId}: ${error.message}`, 'error');
       alert(`Error saving allocation: ${error.message}`);
       return false;
+    } else if (!updatedRows || updatedRows.length === 0) {
+      // Safeguard: job row was not matched in DB (e.g., job ID renamed by another user)
+      setJobs(previousJobsSnapshot);
+      addNotification(`Could not find job #${jobId} in database to save allocation. Refreshing schedule...`, 'warning');
+      alert(`Warning: Job #${jobId} was modified or renamed by another user. The schedule has been refreshed — please re-apply your allocation.`);
+      await fetchJobs();
+      return false;
     } else {
+      // POST-WRITE VERIFICATION: confirm Supabase persisted every assigned crew member
+      const persistedCrew = Array.from(new Set(parseDbArray(updatedRows[0]?.writer_crew).map(normalizeResourceName).filter(Boolean)));
+      const persistedKeys = new Set(persistedCrew.map(normalizeResourceKey));
+      const missingAfterWrite = cleanedCrew.filter(c => !persistedKeys.has(normalizeResourceKey(c)));
+      if (missingAfterWrite.length > 0) {
+        addNotification(`Warning: Database did not confirm crew (${missingAfterWrite.join(', ')}) on #${jobId}. Please retry.`, 'error');
+        alert(`Save verification failed for #${jobId}: could not confirm crew [${missingAfterWrite.join(', ')}] in database. Please try saving again.`);
+        await fetchJobs();
+        return false;
+      }
+
       lastMutationAtRef.current = Date.now();
-      await logActivity('ALLOCATE', 'Job Schedule', jobId, `Updated team allocation for job #${jobId}: TL=${cleanedTeamLeader || 'None'}, Vehicles=${cleanedVehicles.join(', ') || 'None'} (Truck Qty: ${payload.truck_qty}), Crew=${cleanedCrew.join(', ') || 'None'}`, job?.shipper_name, job, payload);
+      const previousForLog = liveBeforeWrite ? { ...(job || {}), ...liveBeforeWrite } : job;
+      await logActivity('ALLOCATE', 'Job Schedule', jobId, `Updated team allocation for job #${jobId}: TL=${cleanedTeamLeader || 'None'}, Vehicles=${cleanedVehicles.join(', ') || 'None'} (Truck Qty: ${payload.truck_qty}), Crew=${cleanedCrew.join(', ') || 'None'}`, job?.shipper_name, previousForLog, payload);
+      addNotification(`Saved allocation for ${getCleanJobNo(jobId)}: ${cleanedTeamLeader ? `TL ${cleanedTeamLeader}, ` : ''}${cleanedCrew.length} crew member(s).`, 'success');
       await fetchJobs();
       return true;
     }
@@ -2781,9 +2943,11 @@ const App: React.FC = () => {
         };
       }
 
-      const { error } = await updateJobInSupabase(jobId, payload);
+      const { error, data: updatedRows } = await updateJobInSupabase(jobId, payload);
       if (error) alert(`Error: ${error.message}`);
-      else {
+      else if (!updatedRows || updatedRows.length === 0) {
+        alert(`Warning: Job #${jobId} could not be updated in the database (it may have been modified or renamed). Refreshing schedule...`);
+      } else {
         await logActivity(
           approved ? 'APPROVE' : 'REJECT',
           'Job Schedule',
@@ -2952,12 +3116,20 @@ const App: React.FC = () => {
     }
   };
 
-  const handleAddPersonnel = async (person: Omit<Personnel, 'id'>) => {
+  const handleAddPersonnel = async (person: Omit<Personnel, 'id'>): Promise<boolean> => {
+    const cleanName = typeof person.name === 'string' ? normalizeResourceName(person.name) : person.name;
+    const cleanType = typeof person.type === 'string' ? (normalizeResourceName(person.type) as any) : person.type;
+    // Prevent creating duplicate crew entries with the same name in the active branch
+    const duplicate = personnel.find(p => normalizeResourceName(p.name).toLowerCase() === (cleanName || '').toLowerCase());
+    if (duplicate) {
+      alert(`"${duplicate.name}" already exists in Fleet & Crew (${duplicate.type || 'Crew'}). Any crew member can now be assigned as either Team Leader or Crew Member directly in Job Schedule — please edit the existing profile instead of creating a duplicate.`);
+      return false;
+    }
     const sanitizedPerson = {
       ...person,
       branch: activeBranch || 'UAE',
-      name: typeof person.name === 'string' ? person.name.trim() : person.name,
-      type: typeof person.type === 'string' ? person.type.trim() as any : person.type,
+      name: cleanName,
+      type: cleanType,
       employee_id: typeof person.employee_id === 'string' ? person.employee_id.trim() : person.employee_id,
       emirates_id: typeof person.emirates_id === 'string' ? person.emirates_id.trim() : person.emirates_id,
     };
@@ -2973,18 +3145,21 @@ const App: React.FC = () => {
       } else {
         alert(`Error: ${error.message}`);
       }
+      return false;
     } else {
       await logActivity('CREATE', 'Fleet & Crew', sanitizedPerson.employee_id || sanitizedPerson.name, `Added crew member ${sanitizedPerson.name} (${sanitizedPerson.type})`, sanitizedPerson.name, null, sanitizedPerson);
       await fetchPersonnel();
+      return true;
     }
   };
 
-  const handleEditPersonnel = async (person: Personnel) => {
+  const handleEditPersonnel = async (person: Personnel): Promise<boolean> => {
+    const previousPerson = personnel.find(p => p.id === person.id) || null;
     const sanitizedPerson = {
       ...person,
       branch: person.branch || activeBranch || 'UAE',
-      name: typeof person.name === 'string' ? person.name.trim() : person.name,
-      type: typeof person.type === 'string' ? person.type.trim() as any : person.type,
+      name: typeof person.name === 'string' ? normalizeResourceName(person.name) : person.name,
+      type: typeof person.type === 'string' ? (normalizeResourceName(person.type) as any) : person.type,
       employee_id: typeof person.employee_id === 'string' ? person.employee_id.trim() : person.employee_id,
       emirates_id: typeof person.emirates_id === 'string' ? person.emirates_id.trim() : person.emirates_id,
     };
@@ -3000,10 +3175,13 @@ const App: React.FC = () => {
         vendor_name: sanitizedPerson.vendor_name || null
     }).eq('id', sanitizedPerson.id);
 
-    if (error) alert(`Error updating personnel: ${error.message}`);
-    else {
-      await logActivity('EDIT', 'Fleet & Crew', sanitizedPerson.id, `Updated crew member details for ${sanitizedPerson.name}`, sanitizedPerson.name, null, sanitizedPerson);
+    if (error) {
+      alert(`Error updating personnel: ${error.message}`);
+      return false;
+    } else {
+      await logActivity('EDIT', 'Fleet & Crew', sanitizedPerson.id, `Updated crew member details for ${sanitizedPerson.name}`, sanitizedPerson.name, previousPerson, sanitizedPerson);
       await fetchPersonnel();
+      return true;
     }
   };
   
@@ -3767,6 +3945,7 @@ const App: React.FC = () => {
                 activeBranch={activeBranch || 'UAE'}
                 onSelectBranch={handleSelectBranch}
                 onOpenBranchModal={() => setIsBranchModalOpen(true)}
+                onRefreshResources={() => { fetchPersonnel(); fetchVehicles(); }}
               />
             )}
             {activeTab === 'warehouse' && (

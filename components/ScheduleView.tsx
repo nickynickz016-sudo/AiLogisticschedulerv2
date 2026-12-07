@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { getUAEToday, getCleanJobNo, getJobDayNumber, getJobDayLabel as getJobDayLabelFromUtils, normalizeResourceName, normalizeResourceKey, resourceNamesMatch, safeLocalStorage, downloadExcelWorkbook } from '../utils';
 import { Job, JobStatus, LoadingType, UserProfile, Personnel, Vehicle, UserRole, ShipmentDetailsType, BranchCode, BRANCHES, Priority } from '../types';
 import { Plus, Search, Package, Clock, User, X, Calendar as CalendarIcon, CheckCircle2, Check, Truck, Settings2, Lock, Unlock, Trash2, Users, ChevronLeft, ChevronRight, Maximize, Minimize, Phone, Mail, Briefcase, FileText, AlertCircle, MapPin, RefreshCw, Edit2, Maximize2, Minimize2, Download, Building2, Filter, Loader2, Globe, Tag } from 'lucide-react';
@@ -12,9 +12,14 @@ interface ScheduleViewProps {
   onAddJob: (job: Partial<Job>) => void;
   onEditJob: (job: Job, oldId?: string) => void;
   onDeleteJob: (jobId: string) => void;
-  onUpdateAllocation: (jobId: string, allocation: { team_leader: string, vehicles: string[], writer_crew: string[], truck_qty?: number }) => Promise<boolean | void> | void;
+  onUpdateAllocation: (
+    jobId: string,
+    allocation: { team_leader: string, vehicles: string[], writer_crew: string[], truck_qty?: number },
+    baseline?: { team_leader: string, vehicles: string[], writer_crew: string[] }
+  ) => Promise<boolean | void> | void;
   onToggleLock: (jobId: string) => void;
   onUpdateJobConfirmation?: (jobId: string, isConfirmed: boolean) => void;
+  onRefreshResources?: () => Promise<void> | void;
   currentUser: UserProfile;
   personnel: Personnel[];
   vehicles: Vehicle[];
@@ -60,7 +65,7 @@ const formatCalendarDate = (date: Date): string =>
   `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 
 export const ScheduleView: React.FC<ScheduleViewProps> = ({ 
-  jobs, onAddJob, onEditJob, onDeleteJob, onUpdateAllocation, onToggleLock, onUpdateJobConfirmation, currentUser, personnel, vehicles, users, activeBranch = 'UAE', onSelectBranch, onOpenBranchModal
+  jobs, onAddJob, onEditJob, onDeleteJob, onUpdateAllocation, onToggleLock, onUpdateJobConfirmation, onRefreshResources, currentUser, personnel, vehicles, users, activeBranch = 'UAE', onSelectBranch, onOpenBranchModal
 }) => {
   const [showModal, setShowModal] = useState(false);
   const [isModalExpanded, setIsModalExpanded] = useState(false);
@@ -91,9 +96,18 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     return new Date(y, m - 1, d);
   });
   
-  // UI States for Expansion and Search
+  // UI States for Expansion and Search (separate per section so searching one never hides the other)
   const [expandedSection, setExpandedSection] = useState<'leader' | 'crew' | null>(null);
-  const [searchTerm, setSearchTerm] = useState('');
+  const [leaderSearchTerm, setLeaderSearchTerm] = useState('');
+  const [crewSearchTerm, setCrewSearchTerm] = useState('');
+  const [confirmClearCrew, setConfirmClearCrew] = useState(false);
+  const allocationDirtyRef = useRef(false);
+  const activeAllocationJobIdRef = useRef<string | null>(null);
+  const allocationBaselineRef = useRef<{ team_leader: string; vehicles: string[]; writer_crew: string[] }>({
+    team_leader: '',
+    vehicles: [],
+    writer_crew: []
+  });
 
   // Edit Mode State
   const [isEditingMode, setIsEditingMode] = useState(false);
@@ -1066,10 +1080,12 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     }
 
     if (filter) {
-      const q = filter.toLowerCase();
+      const q = filter.toLowerCase().trim();
       const matchSearch = j.id.toLowerCase().includes(q) || 
                           j.shipper_name.toLowerCase().includes(q) ||
-                          (j.priority && j.priority.toLowerCase().includes(q));
+                          (j.priority && j.priority.toLowerCase().includes(q)) ||
+                          (j.team_leader && j.team_leader.toLowerCase().includes(q)) ||
+                          (Array.isArray(j.writer_crew) && j.writer_crew.some(c => c.toLowerCase().includes(q)));
       if (!matchSearch) return false;
     }
 
@@ -1230,14 +1246,29 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     handleCloseModal();
   };
 
+  const closeAllocationModal = () => {
+    activeAllocationJobIdRef.current = null;
+    allocationDirtyRef.current = false;
+    setConfirmClearCrew(false);
+    setShowAllocationModal(null);
+  };
+
   const openAllocationEditor = (job: Job, e: React.MouseEvent) => {
     e.stopPropagation();
     if (!canManageSchedule) return;
+    activeAllocationJobIdRef.current = job.id;
+    allocationDirtyRef.current = false;
+    setConfirmClearCrew(false);
     setShowAllocationModal(job);
     const normVehicles = Array.from(new Set((job.vehicles || []).map(v => normalizeResourceName(v)).filter(Boolean)));
     const normCrew = Array.from(new Set((job.writer_crew || []).map(c => normalizeResourceName(c)).filter(Boolean)));
     const normTL = normalizeResourceName(job.team_leader);
     const initialTrucks = normVehicles.filter(v => !/bus/i.test(v)).length;
+    allocationBaselineRef.current = {
+      team_leader: normTL,
+      vehicles: normVehicles,
+      writer_crew: normCrew
+    };
     setEditAllocation({ 
       team_leader: normTL, 
       vehicles: normVehicles,
@@ -1246,7 +1277,60 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     });
     setIsSavingAllocation(false);
     setExpandedSection(null);
-    setSearchTerm('');
+    setLeaderSearchTerm('');
+    setCrewSearchTerm('');
+
+    // Refresh personnel & vehicles so newly added crew members are immediately visible
+    if (onRefreshResources) {
+      Promise.resolve(onRefreshResources()).catch(() => {});
+    }
+
+    // Fetch latest live allocation from Supabase so stale 10s-old snapshots cannot overwrite another user's recent edits
+    void supabase
+      .from('jobs')
+      .select('team_leader, writer_crew, vehicles, vehicle, truck_qty')
+      .eq('id', job.id)
+      .maybeSingle()
+      .then(({ data, error }) => {
+        if (error || !data) return;
+        if (activeAllocationJobIdRef.current !== job.id || allocationDirtyRef.current) return;
+
+        const parseArr = (raw: any): string[] => {
+          if (Array.isArray(raw)) return raw;
+          if (typeof raw === 'string' && raw.trim()) {
+            const trimmed = raw.trim();
+            if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+              return trimmed.slice(1, -1).split(',').map(s => s.replace(/^"|"$/g, '').trim()).filter(Boolean);
+            }
+            return trimmed.split(',').map(s => s.trim()).filter(Boolean);
+          }
+          return [];
+        };
+
+        const liveCrew = Array.from(new Set(parseArr(data.writer_crew).map(normalizeResourceName).filter(Boolean)));
+        const liveVehiclesRaw = Array.isArray(data.vehicles) && data.vehicles.length > 0
+          ? data.vehicles
+          : parseArr(data.vehicle);
+        const liveVehicles = Array.from(new Set(liveVehiclesRaw.map(normalizeResourceName).filter(Boolean)));
+        const liveTL = normalizeResourceName(data.team_leader);
+        const liveTruckCount = liveVehicles.filter(v => !/bus/i.test(v)).length;
+
+        allocationBaselineRef.current = {
+          team_leader: liveTL,
+          vehicles: liveVehicles,
+          writer_crew: liveCrew
+        };
+        setShowAllocationModal(prev => (prev && prev.id === job.id
+          ? { ...prev, team_leader: liveTL, writer_crew: liveCrew, vehicles: liveVehicles, truck_qty: data.truck_qty ?? prev.truck_qty }
+          : prev
+        ));
+        setEditAllocation({
+          team_leader: liveTL,
+          vehicles: liveVehicles,
+          writer_crew: liveCrew,
+          truck_qty: data.truck_qty !== undefined && data.truck_qty !== null ? data.truck_qty : Math.max(1, liveTruckCount || 1)
+        });
+      });
   };
 
   const handleToggleJobLock = (jobId: string, e: React.MouseEvent) => {
@@ -1262,11 +1346,19 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const handleUpdateAllocation = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!showAllocationModal || isSavingAllocation) return;
+
+    // Safeguard: prevent accidental clearing of all previously assigned crew members
+    const hadCrewBefore = (showAllocationModal.writer_crew || []).map(normalizeResourceName).filter(Boolean).length > 0;
+    if (hadCrewBefore && editAllocation.writer_crew.length === 0 && !confirmClearCrew) {
+      setConfirmClearCrew(true);
+      return;
+    }
+
     setIsSavingAllocation(true);
     try {
-      const result = await onUpdateAllocation(showAllocationModal.id, editAllocation);
+      const result = await onUpdateAllocation(showAllocationModal.id, editAllocation, allocationBaselineRef.current);
       if (result !== false) {
-        setShowAllocationModal(null);
+        closeAllocationModal();
       }
     } finally {
       setIsSavingAllocation(false);
@@ -1276,6 +1368,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const toggleCrewMember = (name: string) => {
     const cleanName = normalizeResourceName(name);
     if (!cleanName) return;
+    allocationDirtyRef.current = true;
+    setConfirmClearCrew(false);
     setEditAllocation(prev => {
       const exists = prev.writer_crew.some(n => resourceNamesMatch(n, cleanName));
       if (exists) {
@@ -1289,6 +1383,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const toggleVehicle = (name: string) => {
     const cleanName = normalizeResourceName(name);
     if (!cleanName) return;
+    allocationDirtyRef.current = true;
     setEditAllocation(prev => {
       const exists = prev.vehicles.some(v => resourceNamesMatch(v, cleanName));
       const updatedVehicles = exists
@@ -1306,10 +1401,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const toggleSection = (section: 'leader' | 'crew') => {
     if (expandedSection === section) {
         setExpandedSection(null);
-        setSearchTerm('');
     } else {
         setExpandedSection(section);
-        setSearchTerm('');
     }
   };
 
@@ -1375,8 +1468,15 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     const jobsForMonth = jobs.filter(job => {
         if (job.is_warehouse_activity || job.is_import_clearance || job.is_transporter) return false;
         if (job.status === JobStatus.REJECTED) return false;
-        // Apply filter to month view as well if active
-        if (filter && !job.id.toLowerCase().includes(filter.toLowerCase()) && !job.shipper_name.toLowerCase().includes(filter.toLowerCase())) return false;
+        // Apply filter to month view as well if active (including Team Leader & Crew names)
+        if (filter) {
+            const q = filter.toLowerCase().trim();
+            const match = job.id.toLowerCase().includes(q) ||
+                          job.shipper_name.toLowerCase().includes(q) ||
+                          (job.team_leader && job.team_leader.toLowerCase().includes(q)) ||
+                          (Array.isArray(job.writer_crew) && job.writer_crew.some(c => c.toLowerCase().includes(q)));
+            if (!match) return false;
+        }
         
         // Parse job date string manually to avoid timezone issues
         const [jY, jM, jD] = (job.job_date || '').split('-').map(Number);
@@ -1498,23 +1598,81 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     );
   };
 
-  // Filter lists based on search term (include untyped personnel in crew pool so none are hidden)
-  const teamLeaders = personnel.filter(p => (p.type || '').trim() === 'Team Leader' && p.name.toLowerCase().includes(searchTerm.toLowerCase()));
-  const allCrew = personnel.filter(p => (p.type || '').trim() !== 'Team Leader' && p.name.toLowerCase().includes(searchTerm.toLowerCase()));
+  // Deduplicate & sort personnel so NO staff member is ever hidden by role changes or whitespace duplicates.
+  // Team Leader picker prioritizes Team Leaders first (A-Z), then other staff (A-Z).
+  // Crew picker prioritizes Writer Crew / Drivers first (A-Z), then Team Leaders (A-Z, badged TL).
+  const teamLeaderPool = (() => {
+    const map = new Map<string, Personnel>();
+    for (const p of personnel) {
+      const cleanName = normalizeResourceName(p.name);
+      const key = normalizeResourceKey(cleanName);
+      if (!key) continue;
+      const cleanType = normalizeResourceName(p.type) || 'Writer Crew';
+      const existing = map.get(key);
+      if (!existing || (cleanType === 'Team Leader' && normalizeResourceName(existing.type) !== 'Team Leader')) {
+        map.set(key, { ...p, name: cleanName, type: cleanType as Personnel['type'] });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      const aIsTL = a.type === 'Team Leader' ? 0 : 1;
+      const bIsTL = b.type === 'Team Leader' ? 0 : 1;
+      if (aIsTL !== bIsTL) return aIsTL - bIsTL;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    });
+  })();
 
-  // Use normalized keys (ignoring extra spaces/newlines/case) so formatting diffs never hide or ghost valid crew/fleet
-  const registeredPersonnelKeys = new Set(personnel.map(p => normalizeResourceKey(p.name)).filter(Boolean));
+  const crewPool = (() => {
+    const map = new Map<string, Personnel>();
+    for (const p of personnel) {
+      const cleanName = normalizeResourceName(p.name);
+      const key = normalizeResourceKey(cleanName);
+      if (!key) continue;
+      const cleanType = normalizeResourceName(p.type) || 'Writer Crew';
+      const existing = map.get(key);
+      if (!existing || (cleanType !== 'Team Leader' && normalizeResourceName(existing.type) === 'Team Leader')) {
+        map.set(key, { ...p, name: cleanName, type: cleanType as Personnel['type'] });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      const aIsTL = a.type === 'Team Leader' ? 1 : 0;
+      const bIsTL = b.type === 'Team Leader' ? 1 : 0;
+      if (aIsTL !== bIsTL) return aIsTL - bIsTL;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    });
+  })();
+
+  const normalizedLeaderQuery = leaderSearchTerm.trim().toLowerCase();
+  const normalizedCrewQuery = crewSearchTerm.trim().toLowerCase();
+  const teamLeaders = normalizedLeaderQuery
+    ? teamLeaderPool.filter(p => p.name.toLowerCase().includes(normalizedLeaderQuery))
+    : teamLeaderPool;
+  const allCrew = normalizedCrewQuery
+    ? crewPool.filter(p => p.name.toLowerCase().includes(normalizedCrewQuery))
+    : crewPool;
+
+  // Use normalized keys from the full deduplicated pool so role switches never create ghost blind spots
+  const registeredPersonnelKeys = new Set(crewPool.map(p => normalizeResourceKey(p.name)).filter(Boolean));
   const ghostCrewNames = editAllocation.writer_crew.filter(name => {
     const key = normalizeResourceKey(name);
     return key && !registeredPersonnelKeys.has(key);
   });
   const isGhostTeamLeader = Boolean(
     editAllocation.team_leader &&
-    !personnel.some(p => (p.type || '').trim() === 'Team Leader' && resourceNamesMatch(p.name, editAllocation.team_leader))
+    !registeredPersonnelKeys.has(normalizeResourceKey(editAllocation.team_leader))
   );
 
-  // Identify vehicles assigned to this job but NOT present in the vehicles resource list
-  const registeredVehicleKeys = new Set(vehicles.map(v => normalizeResourceKey(v.name)).filter(Boolean));
+  // Deduplicate vehicles by normalized name and identify legacy/unlisted assigned vehicles
+  const dedupedVehicles = (() => {
+    const map = new Map<string, Vehicle>();
+    for (const v of vehicles) {
+      const cleanName = normalizeResourceName(v.name);
+      const key = normalizeResourceKey(cleanName);
+      if (!key || map.has(key)) continue;
+      map.set(key, { ...v, name: cleanName });
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  })();
+  const registeredVehicleKeys = new Set(dedupedVehicles.map(v => normalizeResourceKey(v.name)).filter(Boolean));
   const ghostVehicleNames = editAllocation.vehicles.filter(name => {
     const key = normalizeResourceKey(name);
     return key && !registeredVehicleKeys.has(key);
@@ -1851,8 +2009,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                                         {job.team_leader ? `TL: ${job.team_leader}` : 'No TL assigned'}
                                       </span>
                                       {job.writer_crew && job.writer_crew.length > 0 && (
-                                        <span className="text-[10px] text-slate-500 font-medium">
-                                          Crew: {job.writer_crew.join(', ')}
+                                        <span className="text-[10px] text-slate-600 font-medium break-words whitespace-normal leading-snug">
+                                          Crew ({job.writer_crew.length}): {job.writer_crew.join(', ')}
                                         </span>
                                       )}
                                     </div>
@@ -2083,8 +2241,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                                     {job.team_leader ? `Leader: ${job.team_leader}` : 'Unassigned'}
                                   </span>
                                   {job.writer_crew && job.writer_crew.length > 0 && (
-                                    <span className="text-[10px] text-slate-500 font-medium leading-tight">
-                                      Crew: {job.writer_crew.join(', ')}
+                                    <span className="text-[10px] text-slate-600 font-medium leading-snug break-words whitespace-normal">
+                                      Crew ({job.writer_crew.length}): {job.writer_crew.join(', ')}
                                     </span>
                                   )}
                                 </div>
@@ -2336,42 +2494,47 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
       {/* Allocation Edit Modal */}
       {showAllocationModal && (
         <div className="fixed inset-0 z-[110] flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-sm overflow-y-auto">
-           <div className={`bg-white rounded-2xl sm:rounded-3xl w-full max-w-lg shadow-2xl animate-in zoom-in-95 duration-300 overflow-hidden flex flex-col my-auto ${expandedSection ? 'h-[90vh] sm:h-[85vh]' : 'max-h-[92vh]'}`}>
-              <div className="p-5 sm:p-8 border-b bg-slate-900 flex justify-between items-center text-white shrink-0">
+           <div className={`bg-white rounded-2xl sm:rounded-3xl w-full max-w-xl shadow-2xl animate-in zoom-in-95 duration-300 overflow-hidden flex flex-col my-auto ${expandedSection ? 'h-[90vh] sm:h-[85vh]' : 'max-h-[92vh]'}`}>
+              <div className="p-5 sm:p-7 border-b bg-slate-900 flex justify-between items-center text-white shrink-0">
                  <div>
                    <h3 className="text-lg font-bold uppercase tracking-widest">Dispatch Allocation</h3>
-                   <p className="text-[10px] font-medium opacity-70 uppercase tracking-tighter">Job No: {getCleanJobNo(showAllocationModal.id)}</p>
+                   <p className="text-[10px] font-medium opacity-75 uppercase tracking-tighter">
+                     Job No: {getCleanJobNo(showAllocationModal.id)} • {activeBranch} Hub ({crewPool.length} Staff)
+                   </p>
                  </div>
                  <div className="flex items-center gap-2">
                     {expandedSection && (
-                        <button onClick={() => { setExpandedSection(null); setSearchTerm(''); }} className="p-2 hover:bg-white/10 rounded-xl transition-all">
+                        <button type="button" onClick={() => setExpandedSection(null)} className="p-2 hover:bg-white/10 rounded-xl transition-all" title="Collapse section">
                             <Minimize2 className="w-5 h-5" />
                         </button>
                     )}
-                    <button onClick={() => setShowAllocationModal(null)} className="p-2 hover:bg-white/10 rounded-xl transition-all"><X className="w-5 h-5" /></button>
+                    <button type="button" onClick={closeAllocationModal} className="p-2 hover:bg-white/10 rounded-xl transition-all"><X className="w-5 h-5" /></button>
                  </div>
               </div>
-              <form onSubmit={handleUpdateAllocation} className="p-8 space-y-6 overflow-y-auto custom-scrollbar flex-1 flex flex-col">
+              <form onSubmit={handleUpdateAllocation} className="p-5 sm:p-7 space-y-5 overflow-y-auto custom-scrollbar flex-1 flex flex-col">
                  
                  {/* Team Leader Section */}
                  <div className={`bg-slate-50 rounded-2xl border border-slate-200 overflow-hidden transition-all duration-300 flex flex-col ${expandedSection === 'leader' ? 'flex-1 h-full min-h-[300px]' : ''} ${expandedSection === 'crew' ? 'hidden' : ''}`}>
-                    <div className="p-4 border-b border-slate-200 flex justify-between items-center bg-white sticky top-0 z-10">
-                        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest flex items-center gap-2">
+                    <div className="p-3.5 border-b border-slate-200 flex flex-wrap justify-between items-center gap-2 bg-white sticky top-0 z-10">
+                        <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest flex items-center gap-2">
                             <User className="w-4 h-4 text-slate-400" /> Assign Team Leader
+                            <span className="text-[9px] font-bold text-slate-400 normal-case">({teamLeaders.length}/{teamLeaderPool.length})</span>
                         </label>
                         <div className="flex items-center gap-2">
-                            {expandedSection === 'leader' && (
-                                <div className="relative">
-                                    <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400"/>
-                                    <input 
-                                        autoFocus
-                                        className="bg-slate-100 rounded-lg pl-8 pr-3 py-1.5 text-xs font-bold outline-none w-40 border-transparent focus:bg-white focus:ring-2 focus:ring-blue-500/20 transition-all" 
-                                        placeholder="Search Leaders..." 
-                                        value={searchTerm}
-                                        onChange={e => setSearchTerm(e.target.value)}
-                                    />
-                                </div>
-                            )}
+                            <div className="relative">
+                                <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400"/>
+                                <input 
+                                    className="bg-slate-100 rounded-lg pl-8 pr-7 py-1.5 text-xs font-bold outline-none w-44 sm:w-48 border border-transparent focus:border-blue-300 focus:bg-white focus:ring-2 focus:ring-blue-500/20 transition-all" 
+                                    placeholder="Search all staff..." 
+                                    value={leaderSearchTerm}
+                                    onChange={e => setLeaderSearchTerm(e.target.value)}
+                                />
+                                {leaderSearchTerm && (
+                                  <button type="button" onClick={() => setLeaderSearchTerm('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700">
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                )}
+                            </div>
                             <button 
                                 type="button"
                                 onClick={() => toggleSection('leader')} 
@@ -2382,45 +2545,90 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                             </button>
                         </div>
                     </div>
-                    <div className={`p-2 overflow-y-auto custom-scrollbar grid grid-cols-1 gap-2 ${expandedSection === 'leader' ? 'flex-1' : 'max-h-32'}`}>
-                       {teamLeaders.length === 0 && !isGhostTeamLeader && <p className="text-xs text-slate-400 p-4 text-center">No Team Leaders available.</p>}
+
+                    {/* Pinned Selected Team Leader */}
+                    {editAllocation.team_leader && (
+                      <div className="px-3.5 py-2 bg-blue-50/80 border-b border-blue-100 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-[9px] font-black uppercase tracking-wider text-blue-700 shrink-0">Selected TL:</span>
+                          <span className="text-xs font-bold text-blue-900 truncate">{editAllocation.team_leader}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            allocationDirtyRef.current = true;
+                            setEditAllocation(prev => ({ ...prev, team_leader: '' }));
+                          }}
+                          className="text-[10px] font-bold text-blue-600 hover:text-rose-600 px-2 py-0.5 rounded-md hover:bg-white transition-colors shrink-0"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    )}
+
+                    <div className={`p-2 overflow-y-auto custom-scrollbar grid grid-cols-1 gap-1.5 ${expandedSection === 'leader' ? 'flex-1' : 'max-h-36'}`}>
+                       {teamLeaderPool.length === 0 && !isGhostTeamLeader && (
+                         <p className="text-xs text-slate-400 p-4 text-center">
+                           No staff registered under {activeBranch} Hub yet — add them in Fleet &amp; Crew.
+                         </p>
+                       )}
+                       {teamLeaderPool.length > 0 && teamLeaders.length === 0 && !isGhostTeamLeader && (
+                         <p className="text-xs text-slate-400 p-4 text-center">No staff matching "{leaderSearchTerm}".</p>
+                       )}
                        {teamLeaders.map(tl => {
                          const isSelected = resourceNamesMatch(editAllocation.team_leader, tl.name);
+                         const isNonTLRole = tl.type !== 'Team Leader';
                          return (
                            <button
                              key={tl.id}
                              type="button"
-                             onClick={() => setEditAllocation({...editAllocation, team_leader: normalizeResourceName(tl.name)})}
-                             className={`px-4 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center ${
+                             onClick={() => {
+                               allocationDirtyRef.current = true;
+                               setEditAllocation(prev => ({
+                                 ...prev,
+                                 team_leader: isSelected ? '' : normalizeResourceName(tl.name)
+                               }));
+                             }}
+                             className={`px-3.5 py-2.5 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center ${
                                isSelected
                                  ? 'bg-blue-600 border-blue-600 text-white shadow-md'
-                                 : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300 hover:bg-slate-50'
+                                 : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300 hover:bg-slate-50'
                              }`}
                            >
-                             <div className="flex flex-col">
-                                <span className="truncate pr-2 text-sm">{tl.name}</span>
+                             <div className="flex flex-col min-w-0">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="truncate text-xs sm:text-sm">{tl.name}</span>
+                                  {isNonTLRole && (
+                                    <span className={`text-[8px] font-black uppercase px-1.5 py-0.5 rounded shrink-0 ${isSelected ? 'bg-blue-500 text-white' : 'bg-slate-100 text-slate-500'}`}>
+                                      {tl.type}
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="flex items-center gap-1.5 mt-0.5">
                                   <div className={`w-1.5 h-1.5 rounded-full ${tl.status === 'Available' ? 'bg-emerald-500' : 'bg-rose-500'}`}></div>
-                                  <span className={`text-[9px] uppercase tracking-tighter ${isSelected ? 'text-blue-200' : 'text-slate-400'}`}>
+                                  <span className={`text-[9px] uppercase tracking-tighter ${isSelected ? 'text-blue-100' : 'text-slate-400'}`}>
                                     {tl.status}
                                   </span>
                                 </div>
                              </div>
-                             {isSelected && <CheckCircle2 className="w-5 h-5 shrink-0" />}
+                             {isSelected && <CheckCircle2 className="w-4 h-4 shrink-0" />}
                            </button>
                          );
                        })}
                        {isGhostTeamLeader && (
                          <button
                            type="button"
-                           onClick={() => setEditAllocation({...editAllocation, team_leader: ''})}
-                           className="px-4 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center bg-amber-600 border-amber-600 text-white shadow-md hover:bg-amber-700"
-                           title="This Team Leader is currently assigned to this job but is not in the active Team Leaders pool. Click to clear."
+                           onClick={() => {
+                             allocationDirtyRef.current = true;
+                             setEditAllocation(prev => ({ ...prev, team_leader: '' }));
+                           }}
+                           className="px-3.5 py-2.5 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center bg-amber-600 border-amber-600 text-white shadow-md hover:bg-amber-700"
+                           title="This Team Leader is currently assigned to this job but is not in the active Fleet & Crew list. Click to clear."
                          >
                            <div className="flex flex-col min-w-0">
                               <span className="truncate pr-2 text-sm">{editAllocation.team_leader}</span>
                               <span className="text-[9px] uppercase tracking-tighter text-amber-100">
-                                Currently Assigned • Legacy / Removed from Pool (Click to Clear)
+                                Currently Assigned • Not in Active Pool (Click to Clear)
                               </span>
                            </div>
                            <CheckCircle2 className="w-5 h-5 shrink-0" />
@@ -2431,23 +2639,26 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 
                  {/* Crew Section */}
                  <div className={`bg-slate-50 rounded-2xl border border-slate-200 overflow-hidden transition-all duration-300 flex flex-col ${expandedSection === 'crew' ? 'flex-1 h-full min-h-[300px]' : ''} ${expandedSection === 'leader' ? 'hidden' : ''}`}>
-                    <div className="p-4 border-b border-slate-200 flex justify-between items-center bg-white sticky top-0 z-10">
-                        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest flex items-center gap-2">
+                    <div className="p-3.5 border-b border-slate-200 flex flex-wrap justify-between items-center gap-2 bg-white sticky top-0 z-10">
+                        <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest flex items-center gap-2">
                             <Users className="w-4 h-4 text-slate-400" /> Assign Crew Members
+                            <span className="text-[9px] font-bold text-slate-400 normal-case">({allCrew.length}/{crewPool.length})</span>
                         </label>
                         <div className="flex items-center gap-2">
-                            {expandedSection === 'crew' && (
-                                <div className="relative">
-                                    <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400"/>
-                                    <input 
-                                        autoFocus
-                                        className="bg-slate-100 rounded-lg pl-8 pr-3 py-1.5 text-xs font-bold outline-none w-40 border-transparent focus:bg-white focus:ring-2 focus:ring-blue-500/20 transition-all" 
-                                        placeholder="Search Crew..." 
-                                        value={searchTerm}
-                                        onChange={e => setSearchTerm(e.target.value)}
-                                    />
-                                </div>
-                            )}
+                            <div className="relative">
+                                <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400"/>
+                                <input 
+                                    className="bg-slate-100 rounded-lg pl-8 pr-7 py-1.5 text-xs font-bold outline-none w-44 sm:w-48 border border-transparent focus:border-blue-300 focus:bg-white focus:ring-2 focus:ring-blue-500/20 transition-all" 
+                                    placeholder="Search crew name..." 
+                                    value={crewSearchTerm}
+                                    onChange={e => setCrewSearchTerm(e.target.value)}
+                                />
+                                {crewSearchTerm && (
+                                  <button type="button" onClick={() => setCrewSearchTerm('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700">
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                )}
+                            </div>
                             <button 
                                 type="button"
                                 onClick={() => toggleSection('crew')} 
@@ -2458,23 +2669,71 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                             </button>
                         </div>
                     </div>
-                    <div className={`p-2 overflow-y-auto custom-scrollbar grid grid-cols-2 gap-2 ${expandedSection === 'crew' ? 'flex-1 auto-rows-min' : 'max-h-48'}`}>
-                      {allCrew.length === 0 && ghostCrewNames.length === 0 && <p className="text-xs text-slate-400 p-4 col-span-2 text-center">No crew found.</p>}
+
+                    {/* Pinned Selected Crew Members Bar (Always Visible Without Scrolling) */}
+                    {editAllocation.writer_crew.length > 0 && (
+                      <div className="px-3.5 py-2.5 bg-blue-50/80 border-b border-blue-100 space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[9px] font-black uppercase tracking-wider text-blue-700">
+                            Assigned Crew ({editAllocation.writer_crew.length} Selected)
+                          </span>
+                          <span className="text-[9px] text-blue-500 font-semibold">Click × to remove</span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto custom-scrollbar">
+                          {editAllocation.writer_crew.map(name => (
+                            <span
+                              key={`chip-${name}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 text-white text-[10px] font-bold shadow-xs"
+                            >
+                              <span>{name}</span>
+                              <button
+                                type="button"
+                                onClick={() => toggleCrewMember(name)}
+                                className="hover:bg-blue-700 rounded p-0.5 transition-colors"
+                                title={`Remove ${name}`}
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className={`p-2 overflow-y-auto custom-scrollbar grid grid-cols-2 gap-2 ${expandedSection === 'crew' ? 'flex-1 auto-rows-min' : 'max-h-52'}`}>
+                      {crewPool.length === 0 && ghostCrewNames.length === 0 && (
+                        <p className="text-xs text-slate-400 p-4 col-span-2 text-center">
+                          No crew registered under {activeBranch} Hub yet — add them in Fleet &amp; Crew.
+                        </p>
+                      )}
+                      {crewPool.length > 0 && allCrew.length === 0 && ghostCrewNames.length === 0 && (
+                        <p className="text-xs text-slate-400 p-4 col-span-2 text-center">
+                          No crew matching "{crewSearchTerm}".
+                        </p>
+                      )}
                       {allCrew.map(crew => {
                         const isSelected = editAllocation.writer_crew.some(n => resourceNamesMatch(n, crew.name));
+                        const isTLRole = crew.type === 'Team Leader';
                         return (
                           <button
                             key={crew.id}
                             type="button"
                             onClick={() => toggleCrewMember(crew.name)}
-                            className={`px-3 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center group relative ${
+                            className={`px-3 py-2.5 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center group relative ${
                               isSelected
                                 ? 'bg-blue-600 border-blue-600 text-white shadow-md'
-                                : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300 hover:bg-slate-50'
+                                : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300 hover:bg-slate-50'
                             }`}
                           >
                             <div className="flex flex-col min-w-0">
-                               <span className="truncate pr-2">{crew.name}</span>
+                               <div className="flex items-center gap-1 min-w-0">
+                                 <span className="truncate">{crew.name}</span>
+                                 {isTLRole && (
+                                   <span className={`text-[7.5px] font-black uppercase px-1 py-0.2 rounded shrink-0 ${isSelected ? 'bg-blue-500 text-white' : 'bg-indigo-50 text-indigo-600 border border-indigo-200'}`}>
+                                     TL
+                                   </span>
+                                 )}
+                               </div>
                                <div className="flex items-center gap-1.5 mt-0.5">
                                  <div className={`w-1.5 h-1.5 rounded-full ${crew.status === 'Available' ? 'bg-emerald-500' : 'bg-rose-500'}`}></div>
                                  <span className={`text-[8px] uppercase tracking-tighter truncate ${isSelected ? 'text-blue-100' : 'text-slate-400'}`}>
@@ -2488,12 +2747,12 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                       })}
                       
                       {/* Render legacy/removed crew members (assigned names not found in the active personnel table) */}
-                      {ghostCrewNames.filter(name => name.toLowerCase().includes(searchTerm.toLowerCase())).map(ghostName => (
+                      {ghostCrewNames.filter(name => !normalizedCrewQuery || name.toLowerCase().includes(normalizedCrewQuery)).map(ghostName => (
                         <button
                           key={`ghost-${ghostName}`}
                           type="button"
                           onClick={() => toggleCrewMember(ghostName)}
-                          className="px-3 py-3 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center group relative bg-amber-600 border-amber-600 text-white shadow-md hover:bg-amber-700 hover:border-amber-700"
+                          className="px-3 py-2.5 rounded-xl border text-[11px] font-bold transition-all text-left flex justify-between items-center group relative bg-amber-600 border-amber-600 text-white shadow-md hover:bg-amber-700 hover:border-amber-700"
                           title="This crew member is assigned to this job, but is currently not in the active Fleet & Crew pool (e.g., deleted or renamed). Click only if you want to unassign them."
                         >
                           <div className="flex flex-col min-w-0">
@@ -2501,7 +2760,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                              <div className="flex items-center gap-1.5 mt-0.5">
                                <div className="w-1.5 h-1.5 rounded-full bg-amber-300"></div>
                                <span className="text-[8px] uppercase tracking-tighter truncate text-amber-100">
-                                 Legacy / Removed from Pool (Click to Unassign)
+                                 Legacy / Not in Pool (Click to Unassign)
                                </span>
                              </div>
                           </div>
@@ -2523,7 +2782,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                            <div className="flex items-center gap-1.5">
                              <button
                                type="button"
-                               onClick={() => setEditAllocation(prev => ({ ...prev, truck_qty: Math.max(1, (prev.truck_qty || 1) - 1) }))}
+                               onClick={() => {
+                                 allocationDirtyRef.current = true;
+                                 setEditAllocation(prev => ({ ...prev, truck_qty: Math.max(1, (prev.truck_qty || 1) - 1) }));
+                               }}
                                className="w-5 h-5 flex items-center justify-center rounded-md bg-white border border-slate-200 text-slate-600 font-black text-xs hover:bg-slate-100 transition-all"
                              >
                                -
@@ -2533,7 +2795,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                              </span>
                              <button
                                type="button"
-                               onClick={() => setEditAllocation(prev => ({ ...prev, truck_qty: (prev.truck_qty || 1) + 1 }))}
+                               onClick={() => {
+                                 allocationDirtyRef.current = true;
+                                 setEditAllocation(prev => ({ ...prev, truck_qty: (prev.truck_qty || 1) + 1 }));
+                               }}
                                className="w-5 h-5 flex items-center justify-center rounded-md bg-white border border-slate-200 text-slate-600 font-black text-xs hover:bg-slate-100 transition-all"
                              >
                                +
@@ -2543,7 +2808,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                       </div>
 
                         <div className="grid grid-cols-2 gap-2 max-h-48 overflow-y-auto custom-scrollbar p-1">
-                          {vehicles.map(v => {
+                          {dedupedVehicles.map(v => {
                             const isSelected = editAllocation.vehicles.some(vn => resourceNamesMatch(vn, v.name));
                             return (
                               <button
@@ -2556,7 +2821,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                                     : 'bg-slate-50 border-slate-200 text-slate-600 hover:border-slate-300'
                                 }`}
                               >
-                                <div className="flex flex-col">
+                                <div className="flex flex-col min-w-0">
                                    <span className="truncate pr-2">{v.name}</span>
                                    <span className={`text-[8px] uppercase tracking-tighter ${isSelected ? 'text-blue-100' : 'text-slate-400'}`}>{v.plate}</span>
                                 </div>
@@ -2577,7 +2842,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                               <div className="flex flex-col min-w-0">
                                  <span className="truncate pr-2">{ghostName}</span>
                                  <span className="text-[8px] uppercase tracking-tighter text-amber-100">
-                                   Legacy / Removed from Pool (Click to Unassign)
+                                   Legacy / Not in Pool (Click to Unassign)
                                  </span>
                               </div>
                               <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -2586,12 +2851,33 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                         </div>
                      </div>
                  )}
+
+                 {/* Crew Clear Safeguard Warning */}
+                 {confirmClearCrew && (
+                   <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-semibold flex items-start gap-2.5 animate-in fade-in">
+                     <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                     <div className="space-y-1">
+                       <p className="font-bold">All previously assigned crew members were removed.</p>
+                       <p className="text-[11px] text-amber-800">
+                         Click <span className="font-black">Confirm Clear &amp; Save</span> below if you intend to leave this job with 0 crew members, or re-select crew above.
+                       </p>
+                     </div>
+                   </div>
+                 )}
                  
-                 <div className="pt-6 flex gap-4 shrink-0 mt-auto">
-                   <button type="button" disabled={isSavingAllocation} onClick={() => setShowAllocationModal(null)} className="flex-1 py-4 font-bold text-slate-400 hover:text-slate-600 text-[11px] uppercase tracking-widest disabled:opacity-50">Discard</button>
-                   <button type="submit" disabled={isSavingAllocation} className="flex-1 py-4 font-bold bg-blue-600 text-white rounded-xl shadow-lg shadow-blue-200 hover:bg-blue-700 transition-all text-[11px] uppercase tracking-widest disabled:opacity-60 flex items-center justify-center gap-2">
+                 <div className="pt-4 flex gap-4 shrink-0 mt-auto">
+                   <button type="button" disabled={isSavingAllocation} onClick={closeAllocationModal} className="flex-1 py-4 font-bold text-slate-400 hover:text-slate-600 text-[11px] uppercase tracking-widest disabled:opacity-50">Discard</button>
+                   <button
+                     type="submit"
+                     disabled={isSavingAllocation}
+                     className={`flex-1 py-4 font-bold text-white rounded-xl shadow-lg transition-all text-[11px] uppercase tracking-widest disabled:opacity-60 flex items-center justify-center gap-2 ${
+                       confirmClearCrew
+                         ? 'bg-amber-600 hover:bg-amber-700 shadow-amber-200'
+                         : 'bg-blue-600 hover:bg-blue-700 shadow-blue-200'
+                     }`}
+                   >
                      {isSavingAllocation && <Loader2 className="w-4 h-4 animate-spin" />}
-                     {isSavingAllocation ? 'Saving...' : 'Finalize Allocation'}
+                     {isSavingAllocation ? 'Saving...' : confirmClearCrew ? 'Confirm Clear & Save' : 'Finalize Allocation'}
                    </button>
                  </div>
               </form>

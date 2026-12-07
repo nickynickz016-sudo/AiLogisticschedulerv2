@@ -1,8 +1,8 @@
 
 import React, { useState, useEffect } from 'react';
-import { getUAEToday, getCleanJobNo, normalizeResourceName, resourceNamesMatch } from '../utils';
+import { getUAEToday, getCleanJobNo, normalizeResourceName, normalizeResourceKey, resourceNamesMatch } from '../utils';
 import { Job, JobStatus, UserProfile, Personnel, Vehicle, UserRole, SystemSettings, BranchCode, getBranchDetails } from '../types';
-import { Plus, X, Box, User, Clock, AlertCircle, Info, Calendar, RefreshCw, ChevronLeft, ChevronRight, Activity, LayoutList, CalendarDays, Edit2, Truck, Users, ArrowRight, FileDown, Sliders, Calculator } from 'lucide-react';
+import { Plus, X, Box, User, Clock, AlertCircle, Info, Calendar, RefreshCw, ChevronLeft, ChevronRight, Activity, LayoutList, CalendarDays, Edit2, Truck, Users, ArrowRight, FileDown, Sliders, Calculator, Search } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 
@@ -55,9 +55,63 @@ export const WarehouseActivity: React.FC<WarehouseActivityProps> = ({
     vehicles: [] as string[]
   });
 
-  // Safe filtering
-  const teamLeaders = personnel ? personnel.filter(p => p.type && p.type.trim() === 'Team Leader') : [];
-  const availableCrew = personnel ? personnel.filter(p => (p.type || '').trim() !== 'Team Leader') : [];
+  const [crewSearch, setCrewSearch] = useState('');
+
+  // Deduplicated, sorted pools that include ALL staff (matching role first, cross-role badged) so nobody is hidden
+  const teamLeaders = (() => {
+    const map = new Map<string, Personnel>();
+    for (const p of personnel || []) {
+      const cleanName = normalizeResourceName(p.name);
+      const key = normalizeResourceKey(cleanName);
+      if (!key) continue;
+      const cleanType = normalizeResourceName(p.type) || 'Writer Crew';
+      const existing = map.get(key);
+      if (!existing || (cleanType === 'Team Leader' && normalizeResourceName(existing.type) !== 'Team Leader')) {
+        map.set(key, { ...p, name: cleanName, type: cleanType as Personnel['type'] });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      const aIsTL = a.type === 'Team Leader' ? 0 : 1;
+      const bIsTL = b.type === 'Team Leader' ? 0 : 1;
+      if (aIsTL !== bIsTL) return aIsTL - bIsTL;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    });
+  })();
+
+  const availableCrew = (() => {
+    const map = new Map<string, Personnel>();
+    for (const p of personnel || []) {
+      const cleanName = normalizeResourceName(p.name);
+      const key = normalizeResourceKey(cleanName);
+      if (!key) continue;
+      const cleanType = normalizeResourceName(p.type) || 'Writer Crew';
+      const existing = map.get(key);
+      if (!existing || (cleanType !== 'Team Leader' && normalizeResourceName(existing.type) === 'Team Leader')) {
+        map.set(key, { ...p, name: cleanName, type: cleanType as Personnel['type'] });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      const aIsTL = a.type === 'Team Leader' ? 1 : 0;
+      const bIsTL = b.type === 'Team Leader' ? 1 : 0;
+      if (aIsTL !== bIsTL) return aIsTL - bIsTL;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    });
+  })();
+
+  const filteredAvailableCrew = crewSearch.trim()
+    ? availableCrew.filter(c => c.name.toLowerCase().includes(crewSearch.trim().toLowerCase()))
+    : availableCrew;
+
+  const dedupedVehicles = (() => {
+    const map = new Map<string, Vehicle>();
+    for (const v of vehicles || []) {
+      const cleanName = normalizeResourceName(v.name);
+      const key = normalizeResourceKey(cleanName);
+      if (!key || map.has(key)) continue;
+      map.set(key, { ...v, name: cleanName });
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  })();
 
   useEffect(() => {
       if (!isEditing && !showModal) {
@@ -200,6 +254,7 @@ export const WarehouseActivity: React.FC<WarehouseActivityProps> = ({
     });
     setIsEditing(false);
     setOriginalId(null);
+    setCrewSearch('');
   };
 
   const openAddModal = () => {
@@ -580,29 +635,53 @@ export const WarehouseActivity: React.FC<WarehouseActivityProps> = ({
                             <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">Team Leader</label>
                             <select className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none" value={newActivity.team_leader} onChange={e => setNewActivity({...newActivity, team_leader: e.target.value})}>
                                 <option value="">Select Leader</option>
-                                {teamLeaders.map(p => <option key={p.id} value={p.name}>{p.name}</option>)}
+                                {teamLeaders.map(p => (
+                                  <option key={p.id} value={p.name}>
+                                    {p.type === 'Team Leader' ? p.name : `${p.name} (${p.type})`}
+                                  </option>
+                                ))}
                             </select>
                         </div>
                         <div className="space-y-1.5">
                             <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">Truck</label>
                             <select className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none" value={newActivity.vehicles[0] || ''} onChange={e => setNewActivity({...newActivity, vehicles: e.target.value ? [e.target.value] : []})}>
                                 <option value="">Select Vehicle</option>
-                                {vehicles.map(v => <option key={v.id} value={v.name}>{v.name} ({v.plate})</option>)}
+                                {dedupedVehicles.map(v => <option key={v.id} value={v.name}>{v.name} ({v.plate})</option>)}
                             </select>
                         </div>
                     </div>
                     <div className="space-y-2">
-                        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">Crew</label>
-                        <div className="grid grid-cols-2 gap-2 max-h-32 overflow-y-auto custom-scrollbar p-1">
-                            {availableCrew.map(c => {
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1">
+                            Crew ({newActivity.writer_crew.length} selected)
+                          </label>
+                          <div className="relative">
+                            <Search className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-slate-400" />
+                            <input
+                              type="text"
+                              value={crewSearch}
+                              onChange={e => setCrewSearch(e.target.value)}
+                              placeholder="Search crew..."
+                              className="pl-6 pr-2 py-1 text-[10px] font-bold bg-white border border-slate-200 rounded-lg outline-none focus:border-blue-400 w-36"
+                            />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2 max-h-40 overflow-y-auto custom-scrollbar p-1">
+                            {filteredAvailableCrew.map(c => {
                                 const isAssigned = newActivity.writer_crew.some(n => resourceNamesMatch(n, c.name));
                                 return (
                                 <label key={c.id} className={`flex items-center gap-2 px-3 py-2 rounded-lg border cursor-pointer ${isAssigned ? 'bg-blue-50 border-blue-200' : 'bg-white border-slate-200'}`}>
-                                    <input type="checkbox" className="h-3.5 w-3.5" checked={isAssigned} onChange={() => toggleCrew(c.name)} />
+                                    <input type="checkbox" className="h-3.5 w-3.5 shrink-0" checked={isAssigned} onChange={() => toggleCrew(c.name)} />
                                     <span className="text-[10px] font-bold text-slate-700 truncate">{c.name}</span>
+                                    {c.type === 'Team Leader' && (
+                                      <span className="ml-auto text-[7.5px] font-black uppercase px-1 rounded bg-indigo-50 text-indigo-600 border border-indigo-200 shrink-0">TL</span>
+                                    )}
                                 </label>
                                 );
                             })}
+                            {filteredAvailableCrew.length === 0 && (
+                              <p className="col-span-2 text-center text-[10px] text-slate-400 py-3">No matching crew found.</p>
+                            )}
                         </div>
                     </div>
                 </div>
