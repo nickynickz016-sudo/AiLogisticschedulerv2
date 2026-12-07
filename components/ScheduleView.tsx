@@ -111,10 +111,13 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 
   // Edit Mode State
   const [isEditingMode, setIsEditingMode] = useState(false);
+  const [originalDayDates, setOriginalDayDates] = useState<string[]>([]);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   // Define permissions: Admin OR Semi-Admin Ops (Karthik / Reena / SEMI_ADMIN) can manage schedule details (allocation/locks)
+  const isFullAdmin = currentUser.role === UserRole.ADMIN;
   const isOpsAdmin = currentUser.role === UserRole.SEMI_ADMIN || currentUser.employee_id === 'OPS-ADMIN-01' || currentUser.employee_id === 'OPS-ADMIN-02' || currentUser.name.toLowerCase().includes('karthik') || currentUser.name.toLowerCase().includes('reena');
-  const canManageSchedule = currentUser.role === UserRole.ADMIN || isOpsAdmin;
+  const canManageSchedule = isFullAdmin || isOpsAdmin;
   const isOps106 = currentUser.employee_id === 'OPS-106';
 
   const selectedDate = formatCalendarDate(currentDate);
@@ -128,6 +131,11 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const [isSavingAllocation, setIsSavingAllocation] = useState(false);
 
   const today = getLocalDateString(undefined, activeBranch);
+  const isStartDatePast = isEditingMode && Boolean(originalDayDates[0] && originalDayDates[0] < today);
+  const isStartDateLocked = isStartDatePast && !isFullAdmin;
+  const lockedPastDaysCount = isEditingMode && !isFullAdmin
+    ? originalDayDates.filter(d => Boolean(d && d < today)).length
+    : 0;
   
   const getBranchJobPrefix = (branch?: BranchCode) => {
     return branch === 'KSA' ? 'KSA-' : branch === 'QATAR' ? 'QATAR-' : 'AE-';
@@ -902,6 +910,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     setIsModalExpanded(false);
     setNewJob(getInitialNewJobState(activeBranch));
     setDayDates([]);
+    setOriginalDayDates([]);
+    setModalError(null);
     setIsEditingMode(false);
     setSelectedJob(null);
   };
@@ -1105,6 +1115,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
       duration: dur
     });
     setIsEditingMode(true);
+    setModalError(null);
 
     const isMulti = isMultiDayJob(job);
     if (isMulti) {
@@ -1123,18 +1134,23 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
       if (related.length > 0) {
         const dates = related.map(r => r.job_date);
         setDayDates(dates);
+        setOriginalDayDates(dates);
         setNewJob(prev => ({ ...prev, id: cleanId, duration: related.length, job_date: dates[0] || job.job_date }));
       } else {
         setDayDates([job.job_date]);
+        setOriginalDayDates([job.job_date]);
       }
     } else {
       setDayDates([job.job_date]);
+      setOriginalDayDates([job.job_date]);
     }
 
     setShowModal(true);
   };
 
   const handleStartDateChange = (newDate: string) => {
+    if (isStartDateLocked) return;
+    setModalError(null);
     setNewJob(prev => ({ ...prev, job_date: newDate }));
     if (!newDate) return;
     const currentDuration = newJob.duration || 1;
@@ -1148,6 +1164,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
         const diffMs = newDateObj.getTime() - oldDateObj.getTime();
         const updatedDates = dayDates.map((d, idx) => {
           if (idx === 0) return newDate;
+          if (isEditingMode && !isFullAdmin && originalDayDates[idx] && originalDayDates[idx] < today) {
+            return originalDayDates[idx];
+          }
           if (!d) return newDate;
           const subDateObj = new Date(`${d}T00:00:00Z`);
           return new Date(subDateObj.getTime() + diffMs).toISOString().split('T')[0];
@@ -1171,7 +1190,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   };
 
   const handleDurationChange = (newDuration: number) => {
-    const dur = Math.max(1, Math.min(30, newDuration));
+    const minDuration = lockedPastDaysCount > 0 ? lockedPastDaysCount : 1;
+    const dur = Math.max(minDuration, Math.min(30, newDuration));
     setNewJob(prev => ({ ...prev, duration: dur }));
     const startDate = newJob.job_date || getUAEToday();
     const currentDates = [...dayDates];
@@ -1239,6 +1259,17 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     }
 
     if (isEditingMode) {
+        if (!isFullAdmin) {
+          for (let i = 0; i < originalDayDates.length; i++) {
+            const origDate = originalDayDates[i];
+            if (origDate && origDate < today) {
+              if (!finalDayDates[i] || finalDayDates[i] !== origDate) {
+                setModalError(`Past completed job date (${origDate}) is locked and cannot be moved or removed. Please create a new schedule instead, or contact an Admin.`);
+                return;
+              }
+            }
+          }
+        }
         onEditJob({ ...newJob, day_dates: finalDayDates } as Job, selectedJob?.id);
     } else {
         onAddJob({ ...newJob, title: newJob.id, day_dates: finalDayDates });
@@ -2907,6 +2938,12 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
             </div>
             
             <form onSubmit={handleSubmit} className="p-4 sm:p-6 md:p-8 overflow-y-auto custom-scrollbar space-y-8 md:space-y-10">
+              {modalError && (
+                <div className="p-4 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-3 text-rose-700 text-xs font-bold">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                  <span>{modalError}</span>
+                </div>
+              )}
               
               {/* Section 1: Operational Basics */}
               <section>
@@ -2993,15 +3030,43 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                     <input required type="text" className="w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold focus:ring-1 focus:ring-blue-500 outline-none" value={newJob.shipper_name} onChange={e => setNewJob({...newJob, shipper_name: e.target.value})} />
                   </div>
                   <div className="space-y-1.5">
-                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1 flex items-center justify-between">
-                      <span>Start Date *</span>
+                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1 flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5">
+                        <span>Start Date *</span>
+                        {isStartDateLocked && (
+                          <span className="inline-flex items-center gap-1 text-[8.5px] font-black uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                            <Lock className="w-2.5 h-2.5" /> Past Locked
+                          </span>
+                        )}
+                        {isStartDatePast && isFullAdmin && (
+                          <span className="inline-flex items-center gap-1 text-[8.5px] font-black uppercase px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 border border-purple-200">
+                            Admin Override
+                          </span>
+                        )}
+                      </span>
                       {newJob.job_date && (
                         <span className="text-blue-600 font-extrabold text-[9px] bg-blue-50 px-2 py-0.5 rounded border border-blue-100">
                           {new Date(`${newJob.job_date}T00:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' })}
                         </span>
                       )}
                     </label>
-                    <input required type="date" className="w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold focus:ring-1 focus:ring-blue-500 outline-none" value={newJob.job_date} onChange={e => handleStartDateChange(e.target.value)} />
+                    <input
+                      required
+                      type="date"
+                      disabled={isStartDateLocked}
+                      className={`w-full px-5 py-3.5 border rounded-xl text-sm font-bold outline-none ${
+                        isStartDateLocked
+                          ? 'bg-slate-100 border-slate-200 text-slate-500 cursor-not-allowed'
+                          : 'bg-slate-50 border-slate-200 focus:ring-1 focus:ring-blue-500'
+                      }`}
+                      value={newJob.job_date}
+                      onChange={e => handleStartDateChange(e.target.value)}
+                    />
+                    {isStartDateLocked && (
+                      <p className="text-[10px] font-semibold text-amber-700 ml-1">
+                        Past job dates are locked to preserve history. Create a new schedule to book a future date.
+                      </p>
+                    )}
                   </div>
                   <div className="space-y-1.5">
                     <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1 flex items-center justify-between">
@@ -3035,7 +3100,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                       <input 
                         required 
                         type="number" 
-                        min="1" 
+                        min={lockedPastDaysCount > 0 ? lockedPastDaysCount : 1}
                         max="30"
                         className="w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold focus:ring-1 focus:ring-blue-500 outline-none" 
                         value={newJob.duration || 1} 
@@ -3058,11 +3123,12 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                       </div>
                       <p className="text-xs text-slate-500 leading-relaxed">
                         Specify/adjust the execution date for each day of the job below. 
-                        If you move any day (e.g., Day 3 is moved after 1 week), subsequent days will automatically be shifted, and you can freely adjust their dates.
+                        If you move any upcoming day, subsequent upcoming days will automatically be shifted. Past dates remain locked for non-Admins.
                       </p>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         {Array.from({ length: newJob.duration }).map((_, index) => {
                           const dayNum = index + 1;
+                          const isPastDayLocked = isEditingMode && !isFullAdmin && Boolean(originalDayDates[index] && originalDayDates[index] < today);
                           return (
                             <div key={index} className="space-y-1.5 bg-white p-3 rounded-xl border border-slate-200">
                               <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest flex items-center justify-between">
@@ -3074,14 +3140,27 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                                     </span>
                                   )}
                                 </span>
-                                <span className="bg-blue-100 text-blue-700 font-extrabold px-1.5 py-0.5 rounded text-[8px]">Tag</span>
+                                {isPastDayLocked ? (
+                                  <span className="inline-flex items-center gap-1 bg-amber-100 text-amber-800 font-extrabold px-1.5 py-0.5 rounded text-[8px]">
+                                    <Lock className="w-2.5 h-2.5" /> Locked
+                                  </span>
+                                ) : (
+                                  <span className="bg-blue-100 text-blue-700 font-extrabold px-1.5 py-0.5 rounded text-[8px]">Tag</span>
+                                )}
                               </label>
                               <input 
                                 required
                                 type="date"
-                                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold outline-none focus:ring-1 focus:ring-blue-500"
+                                disabled={isPastDayLocked}
+                                className={`w-full px-3 py-2 border rounded-lg text-xs font-bold outline-none ${
+                                  isPastDayLocked
+                                    ? 'bg-slate-100 border-slate-200 text-slate-500 cursor-not-allowed'
+                                    : 'bg-slate-50 border-slate-200 focus:ring-1 focus:ring-blue-500'
+                                }`}
                                 value={dayDates[index] || ''}
                                 onChange={(e) => {
+                                  if (isPastDayLocked) return;
+                                  setModalError(null);
                                   const oldVal = dayDates[index];
                                   const newVal = e.target.value;
                                   if (oldVal && newVal) {
@@ -3092,8 +3171,12 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                                     const updatedDates = [...dayDates];
                                     updatedDates[index] = newVal;
                                     
-                                    // Shift subsequent days by the same difference
+                                    // Shift subsequent non-locked days by the same difference
                                     for (let j = index + 1; j < updatedDates.length; j++) {
+                                      if (isEditingMode && !isFullAdmin && originalDayDates[j] && originalDayDates[j] < today) {
+                                        updatedDates[j] = originalDayDates[j];
+                                        continue;
+                                      }
                                       if (updatedDates[j]) {
                                         const subDateObj = new Date(`${updatedDates[j]}T00:00:00Z`);
                                         const shiftedDateObj = new Date(subDateObj.getTime() + diffMs);
@@ -3106,11 +3189,6 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                                     // If it's Day 1 (index === 0), also update newJob.job_date
                                     if (index === 0) {
                                       setNewJob(prev => ({ ...prev, job_date: newVal }));
-                                    }
-                                    
-                                    // Prompt the user to confirm/adjust succeeding days
-                                    if (index < updatedDates.length - 1) {
-                                      alert(`You moved Day ${dayNum}. We shifted subsequent days accordingly. Please review the dates for Day ${index + 2} onwards and adjust them if needed!`);
                                     }
                                   } else {
                                     const updatedDates = [...dayDates];

@@ -2046,6 +2046,42 @@ const App: React.FC = () => {
       relatedJobs = [oldJob];
     }
 
+    // Protect historical records: non-Admin users cannot move or remove jobs whose date is already in the past.
+    const isFullAdmin = currentUser.role === UserRole.ADMIN;
+    const todayStr = getUAEToday();
+    if (!isFullAdmin) {
+      const targetDayNumCheck = getJobDayNumber(targetId);
+      const proposedTargetDate = (duration > 1 && computedDates[targetDayNumCheck - 1])
+        ? computedDates[targetDayNumCheck - 1]
+        : (job.job_date || computedDates[0]);
+
+      const blockedPastMoves: string[] = [];
+      for (const rJob of relatedJobs) {
+        if (!rJob.job_date || rJob.job_date >= todayStr) continue;
+        if (isTargetMulti && duration > 1) {
+          const dayNum = getJobDayNumber(rJob.id);
+          const plannedDate = computedDates[dayNum - 1];
+          if (!plannedDate || plannedDate !== rJob.job_date) {
+            blockedPastMoves.push(`${getCleanJobNo(rJob.id)} (${rJob.job_date})`);
+          }
+        } else if (rJob.id === targetId) {
+          if (proposedTargetDate !== rJob.job_date) {
+            blockedPastMoves.push(`${getCleanJobNo(rJob.id)} (${rJob.job_date})`);
+          }
+        } else {
+          blockedPastMoves.push(`${getCleanJobNo(rJob.id)} (${rJob.job_date})`);
+        }
+      }
+
+      if (blockedPastMoves.length > 0) {
+        addNotification(
+          `Past completed job dates are locked (${blockedPastMoves[0]}) and cannot be moved or removed. Please create a new schedule instead, or ask an Admin.`,
+          'error'
+        );
+        return;
+      }
+    }
+
     if (isJobNumberEdited) {
       if (isMultiDay) {
         // Multi-day job: Edit the IDs of all related days
